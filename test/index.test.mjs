@@ -1,0 +1,353 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+
+// Mock MyGo Music host environment before importing plugin
+const storage = new Map();
+const settings = new Map();
+let mockWebSignIn = async () => {
+  throw new Error('webSignIn not mocked');
+};
+
+globalThis.host = {
+  platform: 'harmonyos',
+  arch: 'arm64',
+  dir: '/tmp/huawei-music',
+  dataDir: '/tmp/huawei-music-data',
+  storage: {
+    get(k) { return storage.get(k); },
+    set(k, v) { storage.set(k, v); },
+    remove(k) { storage.delete(k); }
+  },
+  setting(k) { return settings.get(k) || ''; },
+  language() { return 'zh-CN'; },
+  t(s) { return s; },
+  openURL() {},
+  signInPrompt() {},
+  webSignIn(opts) { return mockWebSignIn(opts); }
+};
+
+let fetchHandler = null;
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (url, init) => {
+  if (fetchHandler) return fetchHandler(String(url), init || {});
+  return realFetch(url, init);
+};
+
+const plugin = await import('../index.js');
+
+function jsonRes(obj, status = 200) {
+  return new Response(JSON.stringify(obj), {
+    status,
+    headers: { 'content-type': 'application/json' }
+  });
+}
+
+function resetMocks() {
+  storage.clear();
+  settings.clear();
+  fetchHandler = null;
+  mockWebSignIn = async () => {
+    throw new Error('webSignIn not mocked');
+  };
+}
+
+test('OAuth2 PKCE signIn with redirectPrefix verifies S256 challenge and exchanges session', async () => {
+  resetMocks();
+  let capturedAuthUrl = '';
+  let capturedTokenBody = '';
+  let capturedDigest = '';
+
+  mockWebSignIn = async (opts) => {
+    assert.equal(opts.redirectPrefix, 'hms://redirect_uri');
+    capturedAuthUrl = opts.url;
+    const u = new URL(opts.url);
+    assert.equal(u.searchParams.get('code_challenge_method'), 'S256');
+    const state = u.searchParams.get('state');
+    return { redirectUrl: `hms://redirect_uri?code=AUTH_CODE_123&state=${state}` };
+  };
+
+  const fakeIdPayload = Buffer.from(JSON.stringify({
+    sub: 'uid-1',
+    display_name: 'Molly Tester',
+    picture: 'https://contentcenter-drcn.dbankcdn.cn/avatar.png'
+  })).toString('base64url');
+  const fakeIdToken = `eyJhbGciOiJSUzI1NiJ9.${fakeIdPayload}.sig`;
+
+  fetchHandler = async (url, init) => {
+    if (url.includes('/oauth2/v3/token')) {
+      capturedTokenBody = String(init.body || '');
+      return jsonRes({ access_token: 'AT_XYZ', id_token: fakeIdToken, expires_in: 3600 });
+    }
+    if (url.includes('/userinfo/loginex')) {
+      capturedDigest = init.headers.Authorization;
+      const body = JSON.parse(init.body);
+      assert.equal(body.accessToken, 'AT_XYZ');
+      return jsonRes({
+        result: { resultCode: '000000', resultMessage: 'Success!' },
+        token: 'MUSIC_SESSION_TOK',
+        snsUserID: 'SNS_9988',
+        expireTime: '20991231235959'
+      });
+    }
+    if (url.includes('/subscription/detail')) {
+      return jsonRes({
+        result: { resultCode: '000000' },
+        domainSubInfos: [
+          {
+            domainType: '6',
+            subInfos: [
+              {
+                validDate: '20991231235959',
+                productInfo: { productType: '6', productName: '超级音乐会员' }
+              }
+            ]
+          }
+        ]
+      });
+    }
+    throw new Error('Unexpected URL: ' + url);
+  };
+
+  const acc = await plugin.signIn();
+  assert.equal(acc.id, 'SNS_9988');
+  assert.equal(acc.name, 'Molly Tester · 超级音乐会员');
+  assert.equal(acc.imageUrl, 'https://contentcenter-drcn.dbankcdn.cn/avatar.png');
+
+  // Verify pure-JS SHA-256 PKCE S256 matches Node's native crypto.createHash('sha256')
+  const tokenParams = new URLSearchParams(capturedTokenBody);
+  const verifier = tokenParams.get('code_verifier');
+  const expectedChallenge = crypto.createHash('sha256').update(verifier).digest('base64url');
+  const sentChallenge = new URL(capturedAuthUrl).searchParams.get('code_challenge');
+  assert.equal(sentChallenge, expectedChallenge);
+  assert.match(capturedDigest, /^Digest username=app-music-baseline, nonce=[0-9a-f]{48}, created=\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+
+  const loadedAcc = await plugin.account();
+  assert.equal(loadedAcc.id, 'SNS_9988');
+
+  await plugin.signOut();
+  assert.equal(await plugin.account(), null);
+});
+
+test('signIn rejects OAuth state mismatch', async () => {
+  resetMocks();
+  mockWebSignIn = async () => ({ redirectUrl: 'hms://redirect_uri?code=BAD&state=wrong-state' });
+  await assert.rejects(() => plugin.signIn(), /state mismatch/i);
+});
+
+test('manualAuth fallback accepts session JSON directly', async () => {
+  resetMocks();
+  settings.set('manualAuth', JSON.stringify({
+    token: 'MANUAL_TOK',
+    snsUserID: 'USER_42',
+    expireTime: '20990101000000',
+    name: 'Desktop User'
+  }));
+  fetchHandler = async (url) => {
+    if (url.includes('/subscription/detail')) {
+      return jsonRes({ result: { resultCode: '000000' }, domainSubInfos: [] });
+    }
+    throw new Error('Unexpected URL: ' + url);
+  };
+  const acc = await plugin.signIn();
+  assert.equal(acc.id, 'USER_42');
+  assert.equal(acc.name, 'Desktop User');
+});
+
+test('search normalizes tracks (with contentExInfo duration), albums, artists, and playlists', async () => {
+  resetMocks();
+  fetchHandler = async (url, init) => {
+    const reqBody = JSON.parse(init.body);
+    if (reqBody.contentType === '1') {
+      return jsonRes({
+        result: { resultCode: '000000' },
+        hasNextPage: true,
+        songSimpleInfos: [
+          {
+            contentID: '1082313',
+            contentName: '稻香',
+            albumID: '100606',
+            albumName: '魔杰座',
+            artistID: ['6478'],
+            artistName: '周杰伦',
+            picture: { bigImgURL: 'http://image.tingmall.com/cover.jpg' },
+            contentExInfo: JSON.stringify({
+              completeFileInfos: { '1': { duration: '223' } }
+            })
+          }
+        ]
+      });
+    }
+    if (reqBody.contentType === '2') {
+      return jsonRes({
+        result: { resultCode: '000000' },
+        hasNextPage: false,
+        albumSimpleInfos: [
+          {
+            contentID: '100606',
+            contentName: '魔杰座',
+            artistID: ['6478'],
+            artistName: '周杰伦',
+            picture: { bigImgURL: 'https://contentcenter-drcn.dbankcdn.cn/a.webp' },
+            contentExInfo: JSON.stringify({ publishtime: '20081015000000' })
+          }
+        ]
+      });
+    }
+    if (reqBody.contentType === '4') {
+      return jsonRes({
+        result: { resultCode: '000000' },
+        hasNextPage: false,
+        musicListSimpleInfos: [
+          {
+            contentID: 'u.ABC123',
+            contentName: '华语精选',
+            contentType: '4',
+            picture: { bigImgURL: 'https://contentcenter-drcn.dbankcdn.cn/p.webp' }
+          }
+        ]
+      });
+    }
+    return jsonRes({ result: { resultCode: '000000' }, artistSimpleInfos: [] });
+  };
+
+  const trackRes = await plugin.search({ query: '稻香', kind: 'tracks', offset: 0 });
+  assert.equal(trackRes.tracks.length, 1);
+  assert.equal(trackRes.tracks[0].duration, 223000);
+  assert.equal(trackRes.tracks[0].album.imageUrl, 'https://image.tingmall.com/cover.jpg');
+  assert.equal(trackRes.tracks[0].artists[0].id, '6478');
+  assert.equal(trackRes.more, true);
+
+  const albumRes = await plugin.search({ query: '魔杰座', kind: 'albums', offset: 0 });
+  assert.equal(albumRes.albums[0].id, '100606');
+  assert.equal(albumRes.albums[0].released, '2008-10-15');
+
+  const plRes = await plugin.search({ query: '华语', kind: 'playlists', offset: 0 });
+  assert.equal(plRes.playlists[0].id, 'u.ABC123');
+  assert.equal(plRes.playlists[0].mine, false);
+});
+
+test('lyrics parses Huawei .hmrc word-by-word timestamps, Cantonese romanization, and foreign translation', async () => {
+  resetMocks();
+  const sampleHmrc = [
+    '[ti:Sample]',
+    '[1000,2500]<0,500>偏<500,600>偏 ^pin pin',
+    '[4000,3000]<0,400>Hello <400,600>world ^<0,200>你<200,200>好世界'
+  ].join('\n');
+  const sampleLrc = '[00:01.00]偏偏\n[00:04.00]Hello world';
+
+  fetchHandler = async (url) => {
+    if (url.includes('/song/detail/bysongcode')) {
+      return jsonRes({
+        result: { resultCode: '000000' },
+        songInfo: {
+          contentID: 'L1',
+          contentName: 'Sample',
+          lyrics: JSON.stringify({
+            lineByLineLyric: 'https://lyric.tingmall.com/sample.lrc',
+            wordByWordLyric: 'https://music-pics-drcn.dbankcdn.cn/sample.hmrc'
+          })
+        }
+      });
+    }
+    if (url.endsWith('.hmrc')) return new Response(sampleHmrc, { status: 200 });
+    if (url.endsWith('.lrc')) return new Response(sampleLrc, { status: 200 });
+    throw new Error('Unexpected URL: ' + url);
+  };
+
+  const res = await plugin.lyrics({ id: 'L1' });
+  assert.equal(res.lrc, sampleLrc);
+  assert.equal(res.lines.length, 2);
+  // Cantonese line keeps text clean without "^pin pin"
+  assert.equal(res.lines[0].text, '偏偏');
+  assert.equal(res.lines[0].translation, undefined);
+  assert.deepEqual(res.lines[0].words, [
+    { start: 1000, end: 1500, text: '偏' },
+    { start: 1500, end: 2100, text: '偏' }
+  ]);
+  // Foreign line extracts Chinese translation with stripped word tags
+  assert.equal(res.lines[1].text, 'Hello world');
+  assert.equal(res.lines[1].translation, '你好世界');
+  assert.equal(res.lines[1].words[1].start, 4400);
+  assert.equal(res.lines[1].words[1].end, 5000);
+});
+
+test('stream falls back across quality tiers and distinguishes full tracks from preview URLs', async () => {
+  resetMocks();
+  storage.set('hw_session_v1', {
+    token: 'TOK',
+    snsUserID: 'U1',
+    expireTime: '20990101000000',
+    expireMs: Date.UTC(2099, 0, 1)
+  });
+
+  const tried = [];
+  fetchHandler = async (url, init) => {
+    if (url.includes('/file/bycontentcode')) {
+      const body = JSON.parse(init.body);
+      tried.push(body.qualityType);
+      if (body.qualityType === '3') {
+        return jsonRes({
+          result: { resultCode: '000000' },
+          fileURL: 'https://audio.dbankcdn.cn/preview/1082313.mp3',
+          playQuality: '1',
+          type: 'mp3'
+        });
+      }
+      return jsonRes({
+        result: { resultCode: '000000' },
+        fileURL: 'https://audio.dbankcdn.cn/full/1082313.mp3',
+        playQuality: '2',
+        auditionTime: 30000,
+        type: '1'
+      });
+    }
+    throw new Error('Unexpected URL: ' + url);
+  };
+
+  const info = await plugin.stream({ id: '1082313', quality: 'lossless' });
+  assert.deepEqual(tried, ['3', '2']);
+  assert.equal(info.url, 'https://audio.dbankcdn.cn/full/1082313.mp3');
+  assert.equal(info.quality, 'high');
+  assert.equal(info.bitRate, 320);
+});
+
+test('playlist CRUD and favorites hit verified Huawei endpoints', async () => {
+  resetMocks();
+  storage.set('hw_session_v1', {
+    token: 'TOK',
+    snsUserID: 'U1',
+    expireTime: '20990101000000',
+    expireMs: Date.UTC(2099, 0, 1)
+  });
+
+  const calls = [];
+  fetchHandler = async (url, init) => {
+    calls.push({ url, method: init.method, body: init.body ? JSON.parse(init.body) : null });
+    if (url.includes('/playlist/create')) {
+      return jsonRes({ result: { resultCode: '000000' }, playListID: 'PL_NEW_1' });
+    }
+    if (url.includes('/favorite/simple/exist')) {
+      return jsonRes({ result: { resultCode: '000000' }, exist: '1' });
+    }
+    return jsonRes({ result: { resultCode: '000000' } });
+  };
+
+  const created = await plugin.createPlaylist({ name: 'My Jasmine Mix' });
+  assert.equal(created.id, 'PL_NEW_1');
+  assert.equal(created.mine, true);
+
+  await plugin.addToPlaylist({ id: 'PL_NEW_1', trackIds: ['1082313'] });
+  await plugin.removeFromPlaylist({ id: 'PL_NEW_1', trackIds: ['1082313'] });
+  await assert.rejects(() => plugin.savePlaylist({ id: 'PL_NEW_1', on: false }), /cannot be unsaved/i);
+  await plugin.deletePlaylist({ id: 'PL_NEW_1' });
+
+  const likedMap = await plugin.isLiked({ ids: ['1082313'] });
+  assert.equal(likedMap['1082313'], true);
+  await plugin.like({ id: '1082313', on: false });
+
+  assert.ok(calls.some((c) => c.url.includes('/playlist/song/create')));
+  assert.ok(calls.some((c) => c.url.includes('/playlist/song/delete')));
+  assert.ok(calls.some((c) => c.url.includes('/playlist/delete')));
+  assert.ok(calls.some((c) => c.url.includes('/favorite/delete') && c.body.contentID === '1082313'));
+});

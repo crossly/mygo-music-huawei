@@ -1,0 +1,51 @@
+{
+  "id": "huawei-music",
+  "name": "Huawei Music",
+  "version": "0.1.0",
+  "minAppVersion": "0.0.1",
+  "main": "index.js",
+  "icon": "icon.svg",
+  "playback": "stream",
+  "permissions": {
+    "network": [
+      "oauth-login.platform.hicloud.com",
+      "oauth-login.cloud.huawei.com",
+      "api-drcn.music.dbankcloud.cn",
+      "*.dbankcdn.cn",
+      "*.tingmall.com",
+      "*.kuke.com"
+    ]
+  },
+  "settings": [
+    {
+      "key": "quality",
+      "label": "Stream Quality Override",
+      "help": "Leave on Follow App to use the app's audio quality setting. High (320k) and Lossless (FLAC) require a Huawei Music VIP membership.",
+      "type": "select",
+      "options": [
+        { "value": "", "label": "Follow App Setting" },
+        { "value": "standard", "label": "Standard (MP3 128k)" },
+        { "value": "high", "label": "High (MP3 320k · VIP)" },
+        { "value": "lossless", "label": "Lossless (FLAC · VIP)" }
+      ]
+    },
+    {
+      "key": "syncHistory",
+      "label": "Sync Play History",
+      "help": "Report played tracks back to Huawei Music recently played history when signed in.",
+      "type": "boolean"
+    },
+    {
+      "key": "manualAuth",
+      "label": "Manual OAuth Callback / Session (Fallback)",
+      "help": "Optional fallback for desktop hosts without automatic hms:// redirect capture. Paste the hms://redirect_uri?code=... callback URL, an OAuth access_token, or a {\"token\",\"snsUserID\"} session JSON, then click Sign In.",
+      "type": "password"
+    }
+  ],
+  "navigation": [
+    { "builtin": "home" },
+    { "builtin": "liked" },
+    { "builtin": "stations" },
+    { "title": "Discover", "page": "discover", "icon": "compass" }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "name": "mygo-music-huawei",
+  "version": "0.1.0",
+  "description": "Huawei Music plugin for MyGo Music & Molly Music",
+  "type": "module",
+  "main": "index.js",
+  "scripts": {
+    "test": "node --test test/index.test.mjs"
+  },
+  "keywords": [
+    "mygo-music-plugin",
+    "molly-music",
+    "huawei-music"
+  ],
+  "license": "MIT"
+}

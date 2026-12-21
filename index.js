@@ -1,0 +1,2010 @@
+// Huawei Music plugin for MyGo Music / Molly Music
+// Pure ESM JavaScript, zero external dependencies.
+
+const OAUTH_AUTHORIZE_URL = 'https://oauth-login.platform.hicloud.com/oauth2/v3/authorize';
+const OAUTH_TOKEN_URL = 'https://oauth-login.cloud.huawei.com/oauth2/v3/token';
+const API_BASE_URL = 'https://api-drcn.music.dbankcloud.cn';
+const OAUTH_CLIENT_ID = '101444301';
+const OAUTH_REDIRECT_URI = 'hms://redirect_uri';
+const OAUTH_SCOPE = 'openid profile';
+const DIGEST_USERNAME = 'app-music-baseline';
+const CLIENT_USER_AGENT =
+  'model=HBN-AL00,brand=HUAWEI,rom=0,emui=0,os=12,apilevel=31,manufacturer=HUAWEI,useBrandCust=false,harmonyApiLevel=0,huaweiOsBrand=';
+
+const ALLOWED_MEDIA_SUFFIXES = ['.dbankcdn.cn', '.tingmall.com', '.kuke.com'];
+const SESSION_KEY = 'hw_session_v1';
+const PENDING_AUTH_KEY = 'hw_pending_auth_v1';
+const PLAYLIST_KIND_KEY = 'hw_playlist_kinds_v1';
+
+const AUTH_FAILURE_CODES = new Set([
+  '401', '403', '000401', '000403', '1101', '1102', '1107', '1203',
+  '001001', '001002', '001003', '100001', '100002', '100003',
+  '100005', '100006', '100007', '100101', '100102', '300001',
+  '990000', '990006'
+]);
+
+const trackMetaCache = new Map();
+const lyricUrlCache = new Map();
+const likeStateCache = new Map();
+const stationCursorMap = new Map();
+const stationSeenMap = new Map();
+let rngCounter = 0;
+
+function tr(key) {
+  try {
+    if (typeof host !== 'undefined' && host && typeof host.t === 'function') {
+      return host.t(key);
+    }
+  } catch (_) {}
+  return key;
+}
+
+function makeError(code, message) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+function safeStr(val, maxLen = 1024) {
+  if (val === null || val === undefined) return '';
+  const s = String(val).replace(/\0/g, '').trim();
+  return s.length > maxLen ? s.slice(0, maxLen) : s;
+}
+
+function parseMaybeJson(value) {
+  if (!value) return {};
+  if (typeof value === 'object' && !Array.isArray(value)) return value;
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed;
+        }
+      } catch (_) {}
+    }
+  }
+  return {};
+}
+
+function toSafeMediaUrl(raw) {
+  let s = safeStr(raw, 2048);
+  if (!s) return '';
+  if (s.startsWith('//')) s = 'https:' + s;
+  else if (s.toLowerCase().startsWith('http://')) s = 'https://' + s.slice(7);
+  if (!s.toLowerCase().startsWith('https://')) return '';
+  try {
+    const parsed = new URL(s);
+    if (parsed.username || parsed.password) return '';
+    if (parsed.port && parsed.port !== '443') return '';
+    const hostname = parsed.hostname.toLowerCase();
+    for (let i = 0; i < ALLOWED_MEDIA_SUFFIXES.length; i++) {
+      const suffix = ALLOWED_MEDIA_SUFFIXES[i];
+      if (hostname.endsWith(suffix) && hostname.length > suffix.length) {
+        return parsed.href;
+      }
+    }
+  } catch (_) {}
+  return '';
+}
+
+function storeGet(key) {
+  try {
+    return host.storage.get(key);
+  } catch (_) {
+    return undefined;
+  }
+}
+
+function storeSet(key, val) {
+  try {
+    if (val === undefined || val === null) host.storage.remove(key);
+    else host.storage.set(key, val);
+  } catch (_) {}
+}
+
+function readSetting(key) {
+  try {
+    return safeStr(host.setting(key), 8192);
+  } catch (_) {
+    return '';
+  }
+}
+
+function trimLru(map, maxEntries) {
+  while (map.size > maxEntries) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+// ---------- Pure-JS SHA-256 & Base64URL ----------
+
+const SHA256_K = (() => {
+  const primes = [];
+  for (let n = 2; primes.length < 64; n++) {
+    let prime = true;
+    for (let d = 2; d * d <= n; d++) {
+      if (n % d === 0) {
+        prime = false;
+        break;
+      }
+    }
+    if (prime) primes.push(n);
+  }
+  return primes.map((p) => Math.floor((Math.cbrt(p) % 1) * 0x100000000) >>> 0);
+})();
+
+const SHA256_INIT = (() => {
+  const first8 = [2, 3, 5, 7, 11, 13, 17, 19];
+  return first8.map((p) => Math.floor((Math.sqrt(p) % 1) * 0x100000000) >>> 0);
+})();
+
+function rotr32(v, bits) {
+  return ((v >>> bits) | (v << (32 - bits))) >>> 0;
+}
+
+function sha256Bytes(input) {
+  const src = input instanceof Uint8Array ? input : new TextEncoder().encode(String(input));
+  const len = src.length;
+  const totalLen = ((len + 9 + 63) >> 6) << 6;
+  const buf = new Uint8Array(totalLen);
+  buf.set(src, 0);
+  buf[len] = 0x80;
+  const bitLenHi = Math.floor(len / 0x20000000);
+  const bitLenLo = (len << 3) >>> 0;
+  const view = new DataView(buf.buffer);
+  view.setUint32(totalLen - 8, bitLenHi, false);
+  view.setUint32(totalLen - 4, bitLenLo, false);
+
+  let [h0, h1, h2, h3, h4, h5, h6, h7] = SHA256_INIT;
+  const w = new Uint32Array(64);
+
+  for (let off = 0; off < totalLen; off += 64) {
+    for (let i = 0; i < 16; i++) {
+      w[i] = view.getUint32(off + i * 4, false);
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = (rotr32(w[i - 15], 7) ^ rotr32(w[i - 15], 18) ^ (w[i - 15] >>> 3)) >>> 0;
+      const s1 = (rotr32(w[i - 2], 17) ^ rotr32(w[i - 2], 19) ^ (w[i - 2] >>> 10)) >>> 0;
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = (rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)) >>> 0;
+      const ch = ((e & f) ^ (~e & g)) >>> 0;
+      const t1 = (h + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = (rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)) >>> 0;
+      const maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
+      const t2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0;
+      d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+
+  const out = new Uint8Array(32);
+  const outView = new DataView(out.buffer);
+  const state = [h0, h1, h2, h3, h4, h5, h6, h7];
+  for (let i = 0; i < 8; i++) outView.setUint32(i * 4, state[i], false);
+  return out;
+}
+
+function bytesToBase64Url(bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function bytesToHex(bytes) {
+  let out = '';
+  for (let i = 0; i < bytes.length; i++) {
+    out += bytes[i].toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
+function randomBytes(size) {
+  const buf = new Uint8Array(size);
+  if (typeof globalThis.crypto === 'object' && globalThis.crypto && typeof globalThis.crypto.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(buf);
+    return buf;
+  }
+  let filled = 0;
+  while (filled < size) {
+    rngCounter += 1;
+    const seed = `${Date.now()}:${rngCounter}:${Math.random()}:${Math.random()}`;
+    const block = sha256Bytes(seed);
+    const take = Math.min(block.length, size - filled);
+    buf.set(block.subarray(0, take), filled);
+    filled += take;
+  }
+  return buf;
+}
+
+function createPkce() {
+  const verifier = bytesToBase64Url(randomBytes(36));
+  const challenge = bytesToBase64Url(sha256Bytes(verifier));
+  return { verifier, challenge };
+}
+
+function buildDigestHeader(sessionToken) {
+  const nonce = bytesToHex(randomBytes(24));
+  const created = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z');
+  const fields = [
+    `username=${DIGEST_USERNAME}`,
+    `nonce=${nonce}`,
+    `created=${created}`
+  ];
+  const cleanTok = safeStr(sessionToken, 4096).replace(/[\r\n,]/g, '');
+  if (cleanTok) fields.push(`token=${cleanTok}`);
+  return `Digest ${fields.join(', ')}`;
+}
+
+// ---------- Session & HTTP Client ----------
+
+function parseCompactUtcTimestamp(raw) {
+  const s = safeStr(raw, 32);
+  if (/^\d{14}/.test(s)) {
+    const ms = Date.UTC(
+      Number(s.slice(0, 4)),
+      Number(s.slice(4, 6)) - 1,
+      Number(s.slice(6, 8)),
+      Number(s.slice(8, 10)),
+      Number(s.slice(10, 12)),
+      Number(s.slice(12, 14))
+    );
+    return Number.isFinite(ms) ? ms : 0;
+  }
+  const num = Number(raw);
+  if (Number.isFinite(num) && num > 0) return num < 1e12 ? num * 1000 : num;
+  if (s) {
+    const parsed = Date.parse(s);
+    if (!Number.isNaN(parsed)) return parsed;
+  }
+  return 0;
+}
+
+function formatUtcCompact(date) {
+  const d = date instanceof Date ? date : new Date();
+  const p = (n) => String(n).padStart(2, '0');
+  return (
+    String(d.getUTCFullYear()) +
+    p(d.getUTCMonth() + 1) +
+    p(d.getUTCDate()) +
+    p(d.getUTCHours()) +
+    p(d.getUTCMinutes()) +
+    p(d.getUTCSeconds())
+  );
+}
+
+function getStoredSession() {
+  const raw = storeGet(SESSION_KEY);
+  if (!raw || typeof raw !== 'object') return null;
+  const token = safeStr(raw.token, 4096);
+  const snsUserID = safeStr(raw.snsUserID, 128);
+  if (!token || !snsUserID) return null;
+  const expireMs = Number(raw.expireMs) || parseCompactUtcTimestamp(raw.expireTime);
+  if (expireMs > 0 && expireMs <= Date.now()) {
+    return null;
+  }
+  return {
+    token,
+    snsUserID,
+    expireTime: safeStr(raw.expireTime, 32),
+    expireMs,
+    accountName: safeStr(raw.accountName, 120),
+    avatarUrl: safeStr(raw.avatarUrl, 512),
+    vipPlan: safeStr(raw.vipPlan, 80),
+    isVip: Boolean(raw.isVip)
+  };
+}
+
+function requireSession() {
+  const session = getStoredSession();
+  if (!session) {
+    throw makeError('signIn', tr('Please sign in to Huawei Music first'));
+  }
+  return session;
+}
+
+function isAuthError(httpStatus, resultCode, message) {
+  if (httpStatus === 401 || httpStatus === 403) return true;
+  if (resultCode && AUTH_FAILURE_CODES.has(String(resultCode).trim())) return true;
+  const lower = String(message || '').toLowerCase();
+  return /token|session|expire|unauth|login|失效|过期|未登录|鉴权/.test(lower);
+}
+
+async function huaweiRequest(method, path, { query, body, auth = false, token } = {}) {
+  let effectiveToken = token || '';
+  if (auth && !effectiveToken) {
+    effectiveToken = requireSession().token;
+  }
+  let url = API_BASE_URL + path;
+  if (query && typeof query === 'object') {
+    const pairs = [];
+    for (const key of Object.keys(query)) {
+      const val = query[key];
+      if (val === undefined || val === null) continue;
+      if (Array.isArray(val)) {
+        for (const item of val) {
+          if (item !== undefined && item !== null) {
+            pairs.push(`${encodeURIComponent(key)}=${encodeURIComponent(String(item))}`);
+          }
+        }
+      } else {
+        pairs.push(`${encodeURIComponent(key)}=${encodeURIComponent(String(val))}`);
+      }
+    }
+    if (pairs.length > 0) {
+      url += (url.includes('?') ? '&' : '?') + pairs.join('&');
+    }
+  }
+
+  const headers = {
+    'Authorization': buildDigestHeader(effectiveToken),
+    'User-Agent': CLIENT_USER_AGENT,
+    'Accept': 'application/json'
+  };
+  const init = { method, headers };
+  if (body !== undefined && body !== null) {
+    headers['Content-Type'] = 'application/json';
+    init.body = typeof body === 'string' ? body : JSON.stringify(body);
+  }
+
+  const res = await fetch(url, init);
+  const rawText = await res.text();
+  let data = null;
+  if (rawText && rawText.trim().length > 0) {
+    try {
+      const parsed = JSON.parse(rawText);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) data = parsed;
+    } catch (_) {}
+  }
+
+  const resObj = data && data.result && typeof data.result === 'object' ? data.result : null;
+  const code = resObj && resObj.resultCode !== undefined ? String(resObj.resultCode) : '';
+  const detail = resObj
+    ? safeStr(resObj.resultMessage || resObj.resultDesc || resObj.resultMsg || resObj.message, 200)
+    : '';
+
+  if (res.status < 200 || res.status >= 300 || (data && data.error !== undefined) || code !== '000000') {
+    if (auth && isAuthError(res.status, code, detail)) {
+      storeSet(SESSION_KEY, null);
+      throw makeError('signIn', tr('Huawei Music session expired, please sign in again'));
+    }
+    const errMsg = detail || `HTTP ${res.status}${code ? ` (${code})` : ''}`;
+    throw makeError(res.status >= 500 || res.status === 0 ? 'network' : 'unavailable', errMsg);
+  }
+  return data;
+}
+
+function decodeJwtPayload(jwt) {
+  const parts = safeStr(jwt, 16384).split('.');
+  if (parts.length < 2) return {};
+  try {
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+    const bin = atob(padded);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const text = new TextDecoder().decode(bytes);
+    const obj = JSON.parse(text);
+    return obj && typeof obj === 'object' ? obj : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function parseAuthCallback(rawInput) {
+  const text = safeStr(rawInput, 8192);
+  if (!text) return { kind: 'empty' };
+  if (text.startsWith('{') && text.endsWith('}')) {
+    try {
+      const obj = JSON.parse(text);
+      const token = safeStr(obj.token, 4096);
+      const snsUserID = safeStr(obj.snsUserID || obj.userId || obj.userID, 128);
+      if (token && snsUserID) {
+        return {
+          kind: 'session',
+          token,
+          snsUserID,
+          expireTime: safeStr(obj.expireTime, 32),
+          accountName: safeStr(obj.accountName || obj.name, 120)
+        };
+      }
+      const accessToken = safeStr(obj.access_token || obj.accessToken, 4096);
+      if (accessToken) {
+        return { kind: 'accessToken', accessToken, idToken: safeStr(obj.id_token || obj.idToken, 8192) };
+      }
+    } catch (_) {}
+  }
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(text) || text.startsWith('?') || text.includes('code=') || text.includes('access_token=')) {
+    let params = null;
+    try {
+      const normalized = text.startsWith('?') ? 'https://callback.local/' + text : text;
+      const parsed = new URL(normalized);
+      params = new URLSearchParams(parsed.search);
+      if (parsed.hash && parsed.hash.length > 1) {
+        const hp = new URLSearchParams(parsed.hash.slice(1));
+        hp.forEach((v, k) => {
+          if (!params.has(k)) params.set(k, v);
+        });
+      }
+    } catch (_) {
+      params = new URLSearchParams(text.replace(/^[?#]/, ''));
+    }
+    const err = safeStr(params.get('error'), 120);
+    if (err) {
+      return { kind: 'error', error: err, description: safeStr(params.get('error_description'), 240) };
+    }
+    const code = safeStr(params.get('code'), 2048);
+    if (code) {
+      return { kind: 'code', code, state: safeStr(params.get('state'), 256) };
+    }
+    const accessToken = safeStr(params.get('access_token') || params.get('accessToken'), 4096);
+    if (accessToken) {
+      return { kind: 'accessToken', accessToken, idToken: safeStr(params.get('id_token') || params.get('idToken'), 8192) };
+    }
+  }
+  return { kind: 'accessToken', accessToken: text, idToken: '' };
+}
+
+async function fetchVipSummary(token) {
+  try {
+    const doc = await huaweiRequest('GET', '/music-order-service/v4/service/subscription/detail', {
+      query: { domainTypes: ['1', '6'] },
+      auth: true,
+      token
+    });
+    const list = Array.isArray(doc.domainSubInfos) ? doc.domainSubInfos : [];
+    const now = Date.now();
+    let bestRank = 0;
+    let bestName = '';
+    for (const entry of list) {
+      if (!entry || typeof entry !== 'object') continue;
+      const subs = Array.isArray(entry.subInfos) ? entry.subInfos : [entry];
+      for (const sub of subs) {
+        if (!sub || typeof sub !== 'object') continue;
+        const pInfo = sub.productInfo && typeof sub.productInfo === 'object' ? sub.productInfo : {};
+        const expMs = parseCompactUtcTimestamp(sub.validDate || sub.endTime || sub.expireTime || sub.validEndTime);
+        if (expMs > 0 && expMs <= now) continue;
+        const typeId = safeStr(pInfo.productType || sub.productType || entry.domainType, 32);
+        let rank = 10;
+        let label = safeStr(pInfo.productName || sub.productName || entry.productName, 80) || 'VIP';
+        if (typeId === '30' || /超钻/.test(label)) rank = 30;
+        else if (typeId === '6' || /超级/.test(label)) rank = 20;
+        if (rank >= bestRank) {
+          bestRank = rank;
+          bestName = label;
+        }
+      }
+    }
+    return { isVip: bestRank > 0, vipPlan: bestName };
+  } catch (_) {
+    return { isVip: false, vipPlan: '' };
+  }
+}
+
+async function completeWithAccessToken(accessToken, idToken) {
+  const profile = decodeJwtPayload(idToken);
+  const loginDoc = await huaweiRequest('POST', '/music-odpapp-service/v5/service/userinfo/loginex', {
+    body: { accessToken }
+  });
+  const token = safeStr(loginDoc.token, 4096);
+  const snsUserID = safeStr(loginDoc.snsUserID || loginDoc.snsUserId, 128);
+  const expireTime = safeStr(loginDoc.expireTime, 32);
+  if (!token || !snsUserID) {
+    throw makeError('signIn', 'Huawei Music session exchange returned empty credentials');
+  }
+  const vip = await fetchVipSummary(token);
+  const baseName =
+    safeStr(profile.display_name || profile.name || profile.nickname || profile.preferred_username, 120) ||
+    tr('Huawei Music Account');
+  const displayName = vip.isVip && vip.vipPlan ? `${baseName} · ${vip.vipPlan}` : baseName;
+  const avatarUrl = safeStr(profile.picture || profile.avatar, 512);
+  const session = {
+    token,
+    snsUserID,
+    expireTime,
+    expireMs: parseCompactUtcTimestamp(expireTime),
+    accountName: displayName,
+    avatarUrl,
+    vipPlan: vip.vipPlan,
+    isVip: vip.isVip,
+    updatedAt: Date.now()
+  };
+  storeSet(SESSION_KEY, session);
+  storeSet(PENDING_AUTH_KEY, null);
+  return {
+    id: session.snsUserID,
+    name: session.accountName,
+    ...(session.avatarUrl ? { imageUrl: session.avatarUrl } : {})
+  };
+}
+
+async function exchangeAuthCode(code, verifier, redirectUri) {
+  const form = new URLSearchParams();
+  form.set('grant_type', 'authorization_code');
+  form.set('client_id', OAUTH_CLIENT_ID);
+  form.set('redirect_uri', redirectUri || OAUTH_REDIRECT_URI);
+  form.set('code', code);
+  form.set('code_verifier', verifier);
+
+  const res = await fetch(OAUTH_TOKEN_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: form.toString()
+  });
+  const text = await res.text();
+  let doc = null;
+  try {
+    doc = JSON.parse(text);
+  } catch (_) {}
+  if (!res.ok || !doc || !doc.access_token) {
+    const desc = doc ? safeStr(doc.error_description || doc.error, 200) : `HTTP ${res.status}`;
+    throw makeError('signIn', `OAuth token exchange failed: ${desc}`);
+  }
+  return completeWithAccessToken(String(doc.access_token), safeStr(doc.id_token, 8192));
+}
+
+async function applyManualCredential(rawText) {
+  const parsed = parseAuthCallback(rawText);
+  if (parsed.kind === 'empty') return null;
+  if (parsed.kind === 'error') {
+    throw makeError('signIn', parsed.description || parsed.error || 'Authorization denied');
+  }
+  if (parsed.kind === 'session') {
+    const vip = await fetchVipSummary(parsed.token);
+    const baseName = parsed.accountName || tr('Huawei Music Account');
+    const session = {
+      token: parsed.token,
+      snsUserID: parsed.snsUserID,
+      expireTime: parsed.expireTime,
+      expireMs: parseCompactUtcTimestamp(parsed.expireTime),
+      accountName: vip.isVip && vip.vipPlan ? `${baseName} · ${vip.vipPlan}` : baseName,
+      avatarUrl: '',
+      vipPlan: vip.vipPlan,
+      isVip: vip.isVip,
+      updatedAt: Date.now()
+    };
+    storeSet(SESSION_KEY, session);
+    storeSet(PENDING_AUTH_KEY, null);
+    return { id: session.snsUserID, name: session.accountName };
+  }
+  if (parsed.kind === 'code') {
+    const pending = storeGet(PENDING_AUTH_KEY);
+    if (!pending || typeof pending !== 'object' || !pending.verifier) {
+      throw makeError('signIn', 'Missing pending OAuth verifier; please start sign-in again');
+    }
+    if (pending.state && parsed.state && pending.state !== parsed.state) {
+      throw makeError('signIn', 'OAuth state mismatch');
+    }
+    return exchangeAuthCode(parsed.code, String(pending.verifier), safeStr(pending.redirectUri, 256) || OAUTH_REDIRECT_URI);
+  }
+  if (parsed.kind === 'accessToken') {
+    return completeWithAccessToken(parsed.accessToken, parsed.idToken || '');
+  }
+  return null;
+}
+
+// ---------- Data Normalizers ----------
+
+function pickImageFromPicture(pic) {
+  if (!pic) return '';
+  if (typeof pic === 'string') return toSafeMediaUrl(pic);
+  if (typeof pic !== 'object') return '';
+  const fields = [
+    pic.bigImgURL, pic.middleImgURL, pic.smallImgURL,
+    pic.bigImgUrl, pic.middleImgUrl, pic.smallImgUrl,
+    pic.bImg, pic.mImg, pic.sImg, pic.url
+  ];
+  for (let i = 0; i < fields.length; i++) {
+    const safe = toSafeMediaUrl(fields[i]);
+    if (safe) return safe;
+  }
+  return '';
+}
+
+function pickCoverUrl(obj, ex) {
+  if (!obj || typeof obj !== 'object') return '';
+  const candidates = [
+    pickImageFromPicture(obj.picture),
+    pickImageFromPicture(obj.pic),
+    toSafeMediaUrl(obj.coverUrl || obj.cover || obj.picUrl || obj.imgUrl || obj.imageUrl),
+    pickImageFromPicture(obj.albumNamePair && obj.albumNamePair.picture),
+    ex ? pickImageFromPicture(ex.picture) : '',
+    ex ? toSafeMediaUrl(ex.oriUrl || ex.albumPictureURL) : ''
+  ];
+  for (let i = 0; i < candidates.length; i++) {
+    if (candidates[i]) return candidates[i];
+  }
+  return '';
+}
+
+function toDurationMs(val) {
+  const num = Number(val);
+  if (!Number.isFinite(num) || num <= 0) return 0;
+  return num < 10000 ? Math.round(num * 1000) : Math.round(num);
+}
+
+function extractDurationFromExtra(ex) {
+  if (!ex || typeof ex !== 'object') return 0;
+  const direct = toDurationMs(ex.duration ?? ex.playTime ?? ex.songLength);
+  if (direct > 0) return direct;
+  if (ex.completeFileInfos && typeof ex.completeFileInfos === 'object') {
+    for (const qKey of ['1', '2', '3']) {
+      const entry = ex.completeFileInfos[qKey];
+      if (entry && typeof entry === 'object') {
+        const d = toDurationMs(entry.duration);
+        if (d > 0) return d;
+      }
+    }
+  }
+  return 0;
+}
+
+function extractArtistsList(obj, ex) {
+  const out = [];
+  const seen = new Set();
+  const push = (id, name) => {
+    const cleanName = safeStr(name, 160);
+    if (!cleanName) return;
+    const cleanId = safeStr(id, 128);
+    const key = cleanId || cleanName;
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push({ id: cleanId, name: cleanName });
+  };
+
+  const pairArrays = [
+    obj.artistNamePairs,
+    obj.artists,
+    obj.singerList,
+    ex && Array.isArray(ex.authorInfos) ? ex.authorInfos : null
+  ];
+  for (const list of pairArrays) {
+    if (!Array.isArray(list) || list.length === 0) continue;
+    for (const entry of list) {
+      if (typeof entry === 'string') {
+        push('', entry);
+      } else if (entry && typeof entry === 'object') {
+        push(entry.code || entry.artistID || entry.artistId || entry.artistCode || entry.id, entry.name || entry.artistName || entry.singerName);
+      }
+    }
+    if (out.length > 0) return out;
+  }
+
+  const rawName = safeStr(obj.artistName || obj.singerName || (ex && ex.artistNames) || obj.singer, 240);
+  const rawIds = Array.isArray(obj.artistID)
+    ? obj.artistID
+    : (ex && Array.isArray(ex.artistCodes) ? ex.artistCodes : []);
+  if (rawName) {
+    const parts = rawName.split(/\s*[/、]\s*/).filter(Boolean);
+    for (let i = 0; i < parts.length; i++) {
+      push(rawIds[i] || (parts.length === 1 ? rawIds[0] : ''), parts[i]);
+    }
+  }
+  return out;
+}
+
+function extractLyricUrlsFromObject(raw) {
+  let lrcUrl = '';
+  let hmrcUrl = '';
+  if (!raw || typeof raw !== 'object') return { lrcUrl, hmrcUrl };
+  const ex = parseMaybeJson(raw.contentExInfo);
+  const blocks = [
+    parseMaybeJson(raw.lyrics),
+    raw.songInfo && typeof raw.songInfo === 'object' ? parseMaybeJson(raw.songInfo.lyrics) : {},
+    ex
+  ];
+  for (const block of blocks) {
+    if (!hmrcUrl) hmrcUrl = toSafeMediaUrl(block.wordByWordLyric);
+    if (!lrcUrl) lrcUrl = toSafeMediaUrl(block.lineByLineLyric || block.lyricAddress || block.lyricAddres);
+  }
+  if (!lrcUrl) {
+    lrcUrl = toSafeMediaUrl(raw.lyricAddress || raw.lyricAddres || (raw.songInfo && raw.songInfo.lyricAddress));
+  }
+  return { lrcUrl, hmrcUrl };
+}
+
+function cacheLyricHint(trackId, raw, detailChecked = false) {
+  if (!trackId) return;
+  const { lrcUrl, hmrcUrl } = extractLyricUrlsFromObject(raw);
+  if (!lrcUrl && !hmrcUrl && !detailChecked) return;
+  const prev = lyricUrlCache.get(trackId) || {};
+  lyricUrlCache.set(trackId, {
+    lrcUrl: lrcUrl || prev.lrcUrl || '',
+    hmrcUrl: hmrcUrl || prev.hmrcUrl || '',
+    detailChecked: Boolean(detailChecked || prev.detailChecked)
+  });
+  trimLru(lyricUrlCache, 240);
+}
+
+function normalizeTrack(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const inner =
+    (raw.songSimpleInfo && typeof raw.songSimpleInfo === 'object')
+      ? raw.songSimpleInfo
+      : ((raw.songInfo && typeof raw.songInfo === 'object') ? raw.songInfo : raw);
+  const ex = parseMaybeJson(inner.contentExInfo || raw.contentExInfo);
+  const id = safeStr(
+    inner.contentID || inner.contentId || inner.songCode || inner.songID || inner.songId ||
+    raw.contentID || raw.contentId || ex.songCode || inner.id || raw.id,
+    128
+  );
+  const name = safeStr(
+    inner.contentName || inner.songName || inner.name || inner.title ||
+    raw.contentName || raw.songName || ex.songName,
+    256
+  );
+  if (!id || !name) return null;
+
+  const artists = extractArtistsList(inner, ex);
+  if (artists.length === 0) {
+    const fallbackArtists = extractArtistsList(raw, {});
+    for (const a of fallbackArtists) artists.push(a);
+  }
+  const albumPair = inner.albumNamePair && typeof inner.albumNamePair === 'object' ? inner.albumNamePair : {};
+  const albumId = safeStr(
+    albumPair.code || albumPair.id || albumPair.albumID ||
+    inner.albumID || inner.albumId || inner.albumCode ||
+    ex.albumCode || raw.albumID,
+    128
+  );
+  const albumName = safeStr(
+    albumPair.name || albumPair.albumName ||
+    inner.albumName || ex.albumName || raw.albumName,
+    256
+  );
+  const coverUrl = pickCoverUrl(inner, ex) || pickCoverUrl(raw, null);
+  const duration =
+    toDurationMs(inner.durationMs ?? inner.duration ?? inner.songLength) ||
+    extractDurationFromExtra(ex) ||
+    toDurationMs(raw.duration);
+
+  cacheLyricHint(id, inner);
+  if (inner !== raw) cacheLyricHint(id, raw);
+
+  const track = {
+    id,
+    name,
+    artists,
+    album: {
+      id: albumId,
+      name: albumName,
+      ...(coverUrl ? { imageUrl: coverUrl } : {})
+    },
+    duration
+  };
+
+  trackMetaCache.set(id, { name, durationSec: Math.round(duration / 1000) });
+  trimLru(trackMetaCache, 300);
+  return track;
+}
+
+function normalizeAlbum(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const ex = parseMaybeJson(raw.contentExInfo);
+  const id = safeStr(raw.contentID || raw.contentId || raw.albumCode || raw.albumID || raw.albumId || raw.id, 128);
+  const name = safeStr(raw.contentName || raw.albumName || raw.name || raw.title, 256);
+  if (!id || !name) return null;
+  const imageUrl = pickCoverUrl(raw, ex);
+  const artists = extractArtistsList(raw, ex);
+  let released = safeStr(raw.releaseDate || ex.publishtime || ex.publishTime || ex.releaseDate, 32);
+  if (/^\d{8}/.test(released)) {
+    released = `${released.slice(0, 4)}-${released.slice(4, 6)}-${released.slice(6, 8)}`;
+  }
+  const album = { id, name };
+  if (imageUrl) album.imageUrl = imageUrl;
+  if (artists.length > 0) album.artists = artists;
+  if (released) album.released = released;
+  return album;
+}
+
+function normalizeArtist(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const ex = parseMaybeJson(raw.contentExInfo);
+  const id = safeStr(raw.contentID || raw.contentId || raw.artistCode || raw.artistID || raw.artistId || raw.id, 128);
+  const name = safeStr(raw.contentName || raw.artistName || raw.singerName || raw.name, 160);
+  if (!id || !name) return null;
+  const imageUrl = pickCoverUrl(raw, ex);
+  return imageUrl ? { id, name, imageUrl } : { id, name };
+}
+
+function normalizePlaylistItem(raw, defaultMine = false) {
+  if (!raw || typeof raw !== 'object') return null;
+  const ex = parseMaybeJson(raw.contentExInfo);
+  const id = safeStr(
+    raw.playListID || raw.playlistId || raw.musicListID || raw.musicListId ||
+    raw.contentID || raw.contentId || ex.playListID || ex.musicListID || raw.id,
+    128
+  );
+  const name = safeStr(
+    raw.playListName || raw.playlistName || raw.musicListName ||
+    raw.contentName || ex.playListName || ex.musicListName || raw.name || raw.title,
+    160
+  );
+  if (!id || !name) return null;
+  const ct = Number(raw.contentType ?? raw.type ?? 0);
+  const mine = ct === 5 || Boolean(raw.playListID || ex.playListID) || defaultMine;
+  const imageUrl = pickCoverUrl(raw, ex);
+  const description = safeStr(raw.listDesc || raw.description || ex.listDesc || ex.description, 400);
+  const trackCount = Math.max(
+    0,
+    Number(raw.totalCount ?? raw.songCount ?? raw.songNum ?? ex.songCount ?? ex.songNum ?? 0) || 0
+  );
+  const pl = { id, name, mine, saved: !mine };
+  if (imageUrl) pl.imageUrl = imageUrl;
+  if (description) pl.description = description;
+  if (trackCount > 0) pl.trackCount = trackCount;
+  return pl;
+}
+
+// ---------- HMRC & LRC Lyrics Parser ----------
+
+function hasHanChars(text) {
+  return /[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]/.test(text);
+}
+
+function stripInlineWordStamps(text) {
+  return text.replace(/<\d+,\d+>/g, '').replace(/\s+/g, ' ').trim();
+}
+
+function parseHmrcLyrics(raw) {
+  if (!raw || typeof raw !== 'string') return [];
+  const lines = [];
+  const rows = raw.replace(/\r\n/g, '\n').split('\n');
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i].trim();
+    if (!row || !row.startsWith('[')) continue;
+    const closeBracket = row.indexOf(']');
+    if (closeBracket <= 1) continue;
+    const header = row.slice(1, closeBracket);
+    const commaIdx = header.indexOf(',');
+    if (commaIdx <= 0) continue;
+    const lineStart = Number(header.slice(0, commaIdx).trim());
+    const lineDur = Number(header.slice(commaIdx + 1).trim());
+    if (!Number.isFinite(lineStart) || !Number.isFinite(lineDur) || lineStart < 0) continue;
+
+    let body = row.slice(closeBracket + 1);
+    let translation = '';
+    const caretIdx = body.indexOf('^');
+    if (caretIdx >= 0) {
+      const tail = stripInlineWordStamps(body.slice(caretIdx + 1));
+      body = body.slice(0, caretIdx).trimEnd();
+      const bodyPlain = stripInlineWordStamps(body);
+      if (tail && hasHanChars(tail) && !hasHanChars(bodyPlain)) {
+        translation = tail;
+      }
+    }
+
+    const words = [];
+    let fullText = '';
+    const tokenRe = /<(\d+),(\d+)>([^<]*)/g;
+    let m;
+    while ((m = tokenRe.exec(body)) !== null) {
+      const offset = Number(m[1]);
+      const dur = Number(m[2]);
+      const chunk = m[3];
+      if (!chunk) continue;
+      const wStart = Math.round(lineStart + offset);
+      const wEnd = Math.round(wStart + Math.max(0, dur));
+      words.push({ start: wStart, end: wEnd, text: chunk });
+      fullText += chunk;
+    }
+
+    const trimmedText = fullText.trim();
+    if (!trimmedText) continue;
+    const lineObj = {
+      start: Math.round(lineStart),
+      end: Math.round(lineStart + Math.max(0, lineDur)),
+      text: trimmedText,
+      words
+    };
+    if (translation) lineObj.translation = translation;
+    lines.push(lineObj);
+  }
+  return lines;
+}
+
+function parsePlainLrcEntries(raw) {
+  if (!raw || typeof raw !== 'string') return [];
+  const entries = [];
+  const rows = raw.replace(/\r\n/g, '\n').split('\n');
+  const tsRe = /\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]/g;
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i];
+    if (!row) continue;
+    const times = [];
+    tsRe.lastIndex = 0;
+    let lastIdx = 0;
+    let m;
+    while ((m = tsRe.exec(row)) !== null) {
+      const min = Number(m[1]);
+      const sec = Number(m[2]);
+      const frac = m[3] || '';
+      const ms = frac.length === 1 ? Number(frac) * 100 : (frac.length === 2 ? Number(frac) * 10 : Number(frac || 0));
+      times.push(min * 60000 + sec * 1000 + ms);
+      lastIdx = m.index + m[0].length;
+    }
+    const text = row.slice(lastIdx).trim();
+    if (!text || times.length === 0) continue;
+    for (const t of times) entries.push({ start: t, text });
+  }
+  return entries;
+}
+
+function mergeLrcSubtitles(hmrcLines, lrcRaw) {
+  if (!hmrcLines.length || !lrcRaw) return hmrcLines;
+  const plain = parsePlainLrcEntries(lrcRaw);
+  if (!plain.length) return hmrcLines;
+  const norm = (s) => s.toLowerCase().replace(/[\s!"#$%&'()*+,\-./:;<=>?@[\\\]^_`{|}~\u3000-\u303F\uFF01-\uFF65]/g, '');
+  for (const p of plain) {
+    const pNorm = norm(p.text);
+    if (!pNorm) continue;
+    let best = null;
+    let bestDist = 1200;
+    for (const line of hmrcLines) {
+      if (line.translation) continue;
+      const dist = Math.abs(line.start - p.start);
+      if (dist <= bestDist && norm(line.text) !== pNorm) {
+        bestDist = dist;
+        best = line;
+      }
+    }
+    if (best && hasHanChars(p.text) && !hasHanChars(best.text)) {
+      best.translation = p.text;
+    }
+  }
+  return hmrcLines;
+}
+
+// ---------- Playlist Kind Registry ----------
+
+function readPlaylistKindMap() {
+  const raw = storeGet(PLAYLIST_KIND_KEY);
+  return raw && typeof raw === 'object' ? raw : {};
+}
+
+function rememberPlaylistKind(id, kind) {
+  if (!id || !kind) return;
+  const map = readPlaylistKindMap();
+  if (map[id] === kind) return;
+  map[id] = kind;
+  const keys = Object.keys(map);
+  if (keys.length > 400) {
+    const trimmed = {};
+    for (let i = keys.length - 300; i < keys.length; i++) {
+      trimmed[keys[i]] = map[keys[i]];
+    }
+    storeSet(PLAYLIST_KIND_KEY, trimmed);
+    return;
+  }
+  storeSet(PLAYLIST_KIND_KEY, map);
+}
+
+function parseHasNextPage(val, rawCount, limit) {
+  if (val === true || val === 1 || val === 'true' || val === '1') return rawCount > 0;
+  if (val === false || val === 0 || val === 'false' || val === '0') return false;
+  return rawCount >= limit && rawCount > 0;
+}
+
+// ---------- Exported Auth API ----------
+
+export async function signIn() {
+  const manual = readSetting('manualAuth');
+  if (manual) {
+    return applyManualCredential(manual);
+  }
+
+  const pkce = createPkce();
+  const state = bytesToHex(randomBytes(20));
+  storeSet(PENDING_AUTH_KEY, {
+    verifier: pkce.verifier,
+    state,
+    redirectUri: OAUTH_REDIRECT_URI,
+    createdAt: Date.now()
+  });
+
+  const authUrl = new URL(OAUTH_AUTHORIZE_URL);
+  authUrl.searchParams.set('client_id', OAUTH_CLIENT_ID);
+  authUrl.searchParams.set('redirect_uri', OAUTH_REDIRECT_URI);
+  authUrl.searchParams.set('response_type', 'code');
+  authUrl.searchParams.set('access_type', 'offline');
+  authUrl.searchParams.set('scope', OAUTH_SCOPE);
+  authUrl.searchParams.set('state', state);
+  authUrl.searchParams.set('code_challenge', pkce.challenge);
+  authUrl.searchParams.set('code_challenge_method', 'S256');
+  authUrl.searchParams.set('countryCode', 'cn');
+  authUrl.searchParams.set('ui_locales', 'zh-cn');
+
+  const finalAuthUrl = authUrl.toString();
+
+  if (typeof host !== 'undefined' && host && typeof host.webSignIn === 'function') {
+    let result;
+    try {
+      result = await host.webSignIn({
+        url: finalAuthUrl,
+        redirectPrefix: OAUTH_REDIRECT_URI,
+        cookiesOf: OAUTH_AUTHORIZE_URL,
+        until: []
+      });
+    } catch (err) {
+      const msg = err && err.message ? String(err.message) : String(err);
+      if (/cancel/i.test(msg) || /superseded/i.test(msg)) {
+        throw makeError('signIn', msg);
+      }
+      // Fallback for upstream desktop hosts without redirectPrefix support
+      if (typeof host.openURL === 'function') {
+        try { host.openURL(finalAuthUrl); } catch (_) {}
+      }
+      if (typeof host.signInPrompt === 'function') {
+        host.signInPrompt({
+          text: tr('Complete Huawei sign-in in your browser, then copy the redirected hms://redirect_uri?code=... URL into the plugin\'s Manual OAuth Callback setting and tap Sign In again.')
+        });
+      }
+      throw makeError('signIn', tr('Complete Huawei sign-in in your browser, then copy the redirected hms://redirect_uri?code=... URL into the plugin\'s Manual OAuth Callback setting and tap Sign In again.'));
+    }
+
+    const callbackUrl =
+      (result && typeof result === 'object' && safeStr(result.redirectUrl || result.url, 4096)) ||
+      (typeof result === 'string' ? safeStr(result, 4096) : '');
+    if (callbackUrl && callbackUrl.toLowerCase().startsWith(OAUTH_REDIRECT_URI)) {
+      const parsed = parseAuthCallback(callbackUrl);
+      if (parsed.kind === 'error') {
+        throw makeError('signIn', parsed.description || parsed.error || 'Authorization denied');
+      }
+      if (parsed.kind !== 'code' || !parsed.code) {
+        throw makeError('signIn', 'Missing authorization code in Huawei callback');
+      }
+      if (parsed.state && parsed.state !== state) {
+        throw makeError('signIn', 'OAuth state mismatch');
+      }
+      return exchangeAuthCode(parsed.code, pkce.verifier, OAUTH_REDIRECT_URI);
+    }
+  }
+
+  if (typeof host !== 'undefined' && host && typeof host.openURL === 'function') {
+    host.openURL(finalAuthUrl);
+  }
+  throw makeError('signIn', tr('Complete Huawei sign-in in your browser, then copy the redirected hms://redirect_uri?code=... URL into the plugin\'s Manual OAuth Callback setting and tap Sign In again.'));
+}
+
+export async function signOut() {
+  storeSet(SESSION_KEY, null);
+  storeSet(PENDING_AUTH_KEY, null);
+  likeStateCache.clear();
+}
+
+export async function account() {
+  const session = getStoredSession();
+  if (!session) return null;
+  const out = {
+    id: session.snsUserID,
+    name: session.accountName || tr('Huawei Music Account')
+  };
+  if (session.avatarUrl) out.imageUrl = session.avatarUrl;
+  return out;
+}
+
+export async function setSetting({ key, value }) {
+  if (key === 'manualAuth' && safeStr(value, 8192)) {
+    try {
+      await applyManualCredential(value);
+    } catch (_) {
+      // Partial input while typing; signIn() will surface any validation error cleanly
+    }
+  }
+}
+
+// ---------- Exported Search & Catalog API ----------
+
+export async function search({ query, kind = 'tracks', offset = 0 }) {
+  const q = safeStr(query, 80);
+  const empty = { tracks: [], albums: [], artists: [], playlists: [], shows: [], more: false };
+  if (!q) return empty;
+
+  const start = Math.max(0, Math.floor(Number(offset) || 0));
+  const limit = 20;
+  const typeMap = { tracks: '1', albums: '2', artists: '3', playlists: '4' };
+  const contentType = typeMap[kind];
+  if (!contentType) return empty;
+
+  const doc = await huaweiRequest('POST', '/music-search-service/v10/service/fuzzysearch', {
+    body: {
+      queryWord: q,
+      contentType,
+      correct: '1',
+      start: String(start),
+      limit: String(limit)
+    }
+  });
+
+  if (contentType === '1') {
+    const raw = Array.isArray(doc.songSimpleInfos) ? doc.songSimpleInfos : [];
+    const tracks = raw.map(normalizeTrack).filter(Boolean);
+    return { ...empty, tracks, more: parseHasNextPage(doc.hasNextPage, raw.length, limit) };
+  }
+  if (contentType === '2') {
+    const raw = Array.isArray(doc.albumSimpleInfos) ? doc.albumSimpleInfos : [];
+    const albums = raw.map(normalizeAlbum).filter(Boolean);
+    return { ...empty, albums, more: parseHasNextPage(doc.hasNextPage, raw.length, limit) };
+  }
+  if (contentType === '3') {
+    const raw = Array.isArray(doc.artistSimpleInfos) ? doc.artistSimpleInfos : [];
+    const artists = raw.map(normalizeArtist).filter(Boolean);
+    return { ...empty, artists, more: parseHasNextPage(doc.hasNextPage, raw.length, limit) };
+  }
+  const raw = Array.isArray(doc.musicListSimpleInfos)
+    ? doc.musicListSimpleInfos
+    : (Array.isArray(doc.playListSimpleInfos) ? doc.playListSimpleInfos : []);
+  const playlists = raw.map((item) => {
+    const pl = normalizePlaylistItem(item, false);
+    if (pl) {
+      pl.mine = false;
+      pl.saved = false;
+      rememberPlaylistKind(pl.id, 'saved');
+    }
+    return pl;
+  }).filter(Boolean);
+  return { ...empty, playlists, more: parseHasNextPage(doc.hasNextPage, raw.length, limit) };
+}
+
+export async function album({ id }) {
+  const albumCode = safeStr(id, 128);
+  if (!albumCode) throw makeError('unavailable', 'Missing album ID');
+
+  const tracks = [];
+  const seen = new Set();
+  let albumObj = null;
+  const pageSize = 50;
+
+  for (let page = 0; page < 4; page++) {
+    const start = page * pageSize;
+    const doc = await huaweiRequest('GET', '/music-metacontent-service/v1/service/album/detail/byalbumcode', {
+      query: { albumCode, start: String(start), limit: String(pageSize) }
+    });
+    const ex = doc && doc.albumInfoEx && typeof doc.albumInfoEx === 'object' ? doc.albumInfoEx : {};
+    if (!albumObj) {
+      const info = ex.albumInfo && typeof ex.albumInfo === 'object' ? ex.albumInfo : ex;
+      albumObj = normalizeAlbum(info) || { id: albumCode, name: safeStr(info.albumName || info.contentName, 200) || albumCode };
+    }
+    const rawSongs = Array.isArray(ex.songSimpleInfos) ? ex.songSimpleInfos : [];
+    let added = 0;
+    for (const item of rawSongs) {
+      const t = normalizeTrack(item);
+      if (!t || seen.has(t.id)) continue;
+      if (!t.album.imageUrl && albumObj.imageUrl) t.album.imageUrl = albumObj.imageUrl;
+      if (!t.album.id) t.album.id = albumObj.id;
+      if (!t.album.name) t.album.name = albumObj.name;
+      seen.add(t.id);
+      tracks.push(t);
+      added++;
+    }
+    if (rawSongs.length < pageSize || added === 0) break;
+  }
+
+  return {
+    album: albumObj || { id: albumCode, name: albumCode },
+    tracks
+  };
+}
+
+export async function artist({ id }) {
+  const artistCode = safeStr(id, 128);
+  if (!artistCode) throw makeError('unavailable', 'Missing artist ID');
+
+  const doc = await huaweiRequest('POST', '/music-metacontent-service/v2/service/artist/detail/byartistcode', {
+    body: { artistCode, songNum: 30, albumNum: 20 }
+  });
+  const ex = doc && doc.artistInfoEx && typeof doc.artistInfoEx === 'object' ? doc.artistInfoEx : {};
+  const info = ex.artistInfo && typeof ex.artistInfo === 'object' ? ex.artistInfo : ex;
+  const artistObj = normalizeArtist(info) || {
+    id: artistCode,
+    name: safeStr(info.artistName || info.contentName, 160) || artistCode
+  };
+
+  const tracks = [];
+  const seenTracks = new Set();
+  const rawSongs = Array.isArray(ex.songSimpleInfos) ? ex.songSimpleInfos : [];
+  for (const item of rawSongs) {
+    const t = normalizeTrack(item);
+    if (!t || seenTracks.has(t.id)) continue;
+    seenTracks.add(t.id);
+    tracks.push(t);
+  }
+
+  if (tracks.length < 15) {
+    try {
+      const extraDoc = await huaweiRequest('GET', '/music-metacontent-service/v1/service/song/simple/byartistcode', {
+        query: { artistCode, start: '0', limit: '30' }
+      });
+      const moreSongs = Array.isArray(extraDoc.songSimpleInfos) ? extraDoc.songSimpleInfos : [];
+      for (const item of moreSongs) {
+        const t = normalizeTrack(item);
+        if (!t || seenTracks.has(t.id)) continue;
+        seenTracks.add(t.id);
+        tracks.push(t);
+      }
+    } catch (_) {}
+  }
+
+  const rawAlbums = Array.isArray(ex.albumSimpleInfos) ? ex.albumSimpleInfos : [];
+  const albums = rawAlbums.map(normalizeAlbum).filter(Boolean);
+
+  return { artist: artistObj, tracks, albums };
+}
+
+// ---------- Exported Favorites & Playlists API ----------
+
+export async function liked({ offset = 0 } = {}) {
+  const session = requireSession();
+  const start = Math.max(0, Math.floor(Number(offset) || 0));
+  const limit = 50;
+  const doc = await huaweiRequest('POST', '/music-userbehavior-service/v3/service/favorite/simple/all', {
+    body: {
+      targetSnsUserID: session.snsUserID,
+      start,
+      limit,
+      contentTypes: [1]
+    },
+    auth: true
+  });
+  const raw = Array.isArray(doc.favoriteInfos) ? doc.favoriteInfos : [];
+  const tracks = [];
+  const seen = new Set();
+  for (const item of raw) {
+    const t = normalizeTrack(item);
+    if (!t || seen.has(t.id)) continue;
+    seen.add(t.id);
+    tracks.push(t);
+    likeStateCache.set(t.id, { liked: true, at: Date.now() });
+  }
+  trimLru(likeStateCache, 500);
+  return { tracks, more: raw.length >= limit };
+}
+
+export async function isLiked({ ids = [] } = {}) {
+  const session = getStoredSession();
+  const out = {};
+  if (!session || !Array.isArray(ids) || ids.length === 0) return out;
+  const now = Date.now();
+  const toQuery = [];
+  for (const rawId of ids) {
+    const id = safeStr(rawId, 128);
+    if (!id) continue;
+    const cached = likeStateCache.get(id);
+    if (cached && now - cached.at < 30000) {
+      out[id] = cached.liked;
+    } else {
+      toQuery.push(id);
+    }
+  }
+  const batchSize = 5;
+  for (let i = 0; i < toQuery.length; i += batchSize) {
+    const slice = toQuery.slice(i, i + batchSize);
+    await Promise.all(slice.map(async (id) => {
+      try {
+        const doc = await huaweiRequest('GET', '/music-userbehavior-service/v1/service/favorite/simple/exist', {
+          query: { contentType: '1', contentID: id },
+          auth: true
+        });
+        const exist = doc && (doc.exist === '1' || doc.exist === 1 || doc.exist === true);
+        out[id] = Boolean(exist);
+        likeStateCache.set(id, { liked: Boolean(exist), at: Date.now() });
+      } catch (_) {
+        out[id] = false;
+      }
+    }));
+  }
+  trimLru(likeStateCache, 500);
+  return out;
+}
+
+export async function like({ id, on }) {
+  const songId = safeStr(id, 128);
+  if (!songId) return;
+  const action = on ? 'create' : 'delete';
+  await huaweiRequest('POST', `/music-userbehavior-service/v1/service/favorite/${action}`, {
+    body: { contentType: '1', contentID: songId },
+    auth: true
+  });
+  likeStateCache.set(songId, { liked: Boolean(on), at: Date.now() });
+}
+
+export async function playlists() {
+  const session = requireSession();
+  const results = [];
+  const seen = new Set();
+  let pageSize = 200;
+
+  for (let start = 0; start < 5000;) {
+    let doc;
+    try {
+      doc = await huaweiRequest('POST', '/music-userbehavior-service/v3/service/favorite/simple/all', {
+        body: {
+          targetSnsUserID: session.snsUserID,
+          start,
+          limit: pageSize,
+          contentTypes: [4, 5, 7]
+        },
+        auth: true
+      });
+    } catch (err) {
+      if (pageSize > 50 && (!err || err.code !== 'signIn')) {
+        pageSize = 50;
+        continue;
+      }
+      throw err;
+    }
+    const items = Array.isArray(doc.favoriteInfos) ? doc.favoriteInfos : [];
+    let added = 0;
+    for (const raw of items) {
+      const pl = normalizePlaylistItem(raw, false);
+      if (!pl) continue;
+      const key = `${pl.mine ? '5' : '4'}:${pl.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      rememberPlaylistKind(pl.id, pl.mine ? 'owned' : 'saved');
+      results.push(pl);
+      added++;
+    }
+    if (items.length < pageSize || added === 0) break;
+    start += items.length;
+  }
+  return results;
+}
+
+async function fetchOwnedPlaylist(playListID) {
+  const tracks = [];
+  const seen = new Set();
+  let metaPl = null;
+  const pageSize = 50;
+
+  const extractOwned = (doc) => {
+    const ex = doc && doc.playListInfoEx && typeof doc.playListInfoEx === 'object' ? doc.playListInfoEx : {};
+    const info = ex.playListInfo && typeof ex.playListInfo === 'object' ? ex.playListInfo : ex;
+    const rawList = Array.isArray(ex.playListSongInfoList)
+      ? ex.playListSongInfoList
+      : (Array.isArray(ex.songSimpleInfos) ? ex.songSimpleInfos : []);
+    const songs = rawList.map(normalizeTrack).filter(Boolean);
+    return { ex, info, rawList, songs };
+  };
+
+  for (let page = 0; page < 6; page++) {
+    const start = page * pageSize;
+    let parsed = null;
+    try {
+      const doc4 = await huaweiRequest('POST', '/music-userbehavior-service/v4/service/playlist/detail/all', {
+        body: { playListID, start, limit: pageSize },
+        auth: true
+      });
+      parsed = extractOwned(doc4);
+    } catch (_) {}
+    if (!parsed || (parsed.rawList.length > 0 && parsed.songs.length === 0)) {
+      const doc1 = await huaweiRequest('GET', '/music-userbehavior-service/v1/service/playlist/detail/all', {
+        query: { playListID, start: String(start), limit: String(pageSize) },
+        auth: true
+      });
+      parsed = extractOwned(doc1);
+    }
+    if (!metaPl) {
+      metaPl = normalizePlaylistItem(parsed.info, true) ||
+        normalizePlaylistItem(parsed.ex, true) ||
+        { id: playListID, name: playListID, mine: true, saved: false };
+      metaPl.mine = true;
+      metaPl.saved = false;
+    }
+    let added = 0;
+    for (const s of parsed.songs) {
+      if (seen.has(s.id)) continue;
+      seen.add(s.id);
+      tracks.push(s);
+      added++;
+    }
+    if (parsed.rawList.length < pageSize || added === 0) break;
+  }
+
+  const out = metaPl || { id: playListID, name: playListID, mine: true, saved: false };
+  if (!out.imageUrl && tracks[0] && tracks[0].album && tracks[0].album.imageUrl) {
+    out.imageUrl = tracks[0].album.imageUrl;
+  }
+  out.trackCount = tracks.length;
+  out.tracks = tracks;
+  return out;
+}
+
+async function fetchPublicPlaylist(musicListID) {
+  const tracks = [];
+  const seen = new Set();
+  let metaPl = null;
+  const pageSize = 50;
+
+  for (let page = 0; page < 6; page++) {
+    const start = page * pageSize;
+    const doc = await huaweiRequest('POST', '/music-operation-service/v2/service/musiclist/detail/bymusiclistid', {
+      body: {
+        musicListID,
+        copyrightSwitch: '1',
+        start,
+        limit: String(pageSize)
+      }
+    });
+    const ex = doc && doc.musicListInfoEx && typeof doc.musicListInfoEx === 'object' ? doc.musicListInfoEx : {};
+    const detail = ex.musicListDetail && typeof ex.musicListDetail === 'object'
+      ? ex.musicListDetail
+      : (ex.musicListInfo && typeof ex.musicListInfo === 'object' ? ex.musicListInfo : ex);
+    if (!metaPl) {
+      metaPl = normalizePlaylistItem(detail, false) || { id: musicListID, name: musicListID, mine: false, saved: false };
+      metaPl.mine = false;
+    }
+    const rawList = Array.isArray(ex.songSimpleInfos) ? ex.songSimpleInfos : [];
+    let added = 0;
+    for (const item of rawList) {
+      const t = normalizeTrack(item);
+      if (!t || seen.has(t.id)) continue;
+      seen.add(t.id);
+      tracks.push(t);
+      added++;
+    }
+    if (rawList.length < pageSize || added === 0) break;
+  }
+
+  const out = metaPl || { id: musicListID, name: musicListID, mine: false, saved: false };
+  if (!out.imageUrl && tracks[0] && tracks[0].album && tracks[0].album.imageUrl) {
+    out.imageUrl = tracks[0].album.imageUrl;
+  }
+  out.trackCount = tracks.length;
+  out.tracks = tracks;
+  return out;
+}
+
+export async function playlist({ id }) {
+  const pid = safeStr(id, 128);
+  if (!pid) throw makeError('unavailable', 'Missing playlist ID');
+  const kindMap = readPlaylistKindMap();
+  const knownKind = kindMap[pid];
+  const hasSession = Boolean(getStoredSession());
+
+  if (knownKind === 'owned') {
+    return fetchOwnedPlaylist(pid);
+  }
+  if (knownKind === 'saved' || pid.startsWith('u.') || !hasSession) {
+    try {
+      return await fetchPublicPlaylist(pid);
+    } catch (err) {
+      if (hasSession && !pid.startsWith('u.')) {
+        return fetchOwnedPlaylist(pid);
+      }
+      throw err;
+    }
+  }
+  try {
+    return await fetchOwnedPlaylist(pid);
+  } catch (_) {
+    return fetchPublicPlaylist(pid);
+  }
+}
+
+export async function createPlaylist({ name }) {
+  const title = safeStr(name, 60);
+  if (!title) throw makeError('unavailable', 'Playlist name cannot be empty');
+  const doc = await huaweiRequest('POST', '/music-userbehavior-service/v1/service/playlist/create', {
+    body: {
+      createTime: formatUtcCompact(new Date()),
+      playListName: title,
+      songCodes: [],
+      shareFlag: '0'
+    },
+    auth: true
+  });
+  const id = safeStr(doc.playListID || doc.playlistId || doc.playlistID, 128);
+  if (!id) throw makeError('unavailable', 'Huawei Music did not return a playlist ID');
+  rememberPlaylistKind(id, 'owned');
+  return { id, name: title, mine: true, saved: false, trackCount: 0, tracks: [] };
+}
+
+export async function deletePlaylist({ id }) {
+  const pid = safeStr(id, 128);
+  if (!pid) return;
+  await huaweiRequest('POST', '/music-userbehavior-service/v1/service/playlist/delete', {
+    body: { playListID: pid },
+    auth: true
+  });
+}
+
+export async function addToPlaylist({ id, trackIds = [] }) {
+  const pid = safeStr(id, 128);
+  const codes = (Array.isArray(trackIds) ? trackIds : []).map((x) => safeStr(x, 128)).filter(Boolean);
+  if (!pid || codes.length === 0) return;
+  await huaweiRequest('POST', '/music-userbehavior-service/v1/service/playlist/song/create', {
+    body: { playListID: pid, songCodes: codes },
+    auth: true
+  });
+}
+
+export async function removeFromPlaylist({ id, trackIds = [] }) {
+  const pid = safeStr(id, 128);
+  const codes = (Array.isArray(trackIds) ? trackIds : []).map((x) => safeStr(x, 128)).filter(Boolean);
+  if (!pid || codes.length === 0) return;
+  await huaweiRequest('POST', '/music-userbehavior-service/v1/service/playlist/song/delete', {
+    body: { playListID: pid, songCodes: codes },
+    auth: true
+  });
+}
+
+export async function savePlaylist({ id, on }) {
+  const pid = safeStr(id, 128);
+  if (!pid) return;
+  const kindMap = readPlaylistKindMap();
+  if (kindMap[pid] === 'owned') {
+    throw makeError('unsupported', 'Owned playlists cannot be unsaved via favorite endpoint');
+  }
+  const action = on ? 'create' : 'delete';
+  await huaweiRequest('POST', `/music-userbehavior-service/v1/service/favorite/${action}`, {
+    body: { contentType: '4', contentID: pid },
+    auth: true
+  });
+}
+
+// ---------- Exported History API ----------
+
+export async function recent() {
+  const doc = await huaweiRequest('GET', '/music-userbehavior-service/v1/service/recentlyplayed/query', {
+    query: { contentType: '1' },
+    auth: true
+  });
+  const raw = Array.isArray(doc.contentSimpleInfos) ? doc.contentSimpleInfos : [];
+  const tracks = [];
+  const seen = new Set();
+  for (const item of raw) {
+    const t = normalizeTrack(item);
+    if (!t || seen.has(t.id)) continue;
+    seen.add(t.id);
+    tracks.push(t);
+  }
+  return tracks;
+}
+
+export async function played({ id }) {
+  if (readSetting('syncHistory') === 'false') return;
+  const session = getStoredSession();
+  const songId = safeStr(id, 128);
+  if (!session || !songId) return;
+  const meta = trackMetaCache.get(songId) || { name: '', durationSec: 0 };
+  const durationSec = meta.durationSec > 0 ? meta.durationSec : 180;
+  try {
+    await huaweiRequest('POST', '/music-userbehavior-service/v1/service/recentlyplayed/create', {
+      body: {
+        createRecentPlayInfos: [
+          {
+            songCode: songId,
+            contentCode: songId,
+            contentType: '1',
+            songName: meta.name,
+            listenType: '1',
+            duration: Math.min(30, durationSec),
+            createTime: formatUtcCompact(new Date()),
+            playCount: 1,
+            songDuration: durationSec
+          }
+        ]
+      },
+      auth: true
+    });
+  } catch (_) {}
+}
+
+// ---------- Exported Stream & Lyrics API ----------
+
+function isPreviewStream(doc, fileUrl) {
+  const lowerUrl = String(fileUrl || '').toLowerCase();
+  if (
+    lowerUrl.includes('/preview/') ||
+    /-64k-ftd-p\.(mp3|m4a)/i.test(lowerUrl) ||
+    /-p\.(mp3|m4a|flac)(\?|$)/i.test(lowerUrl)
+  ) {
+    return true;
+  }
+  if (!doc || typeof doc !== 'object') return false;
+  if (doc.isAudition === true || String(doc.auditionFlag || '').toLowerCase() === 'true' || Number(doc.auditionFlag) === 1) {
+    return true;
+  }
+  const t = safeStr(doc.type, 64).toLowerCase();
+  if (t === '2') return true;
+  return false;
+}
+
+function detectStreamMeta(doc, fileUrl, requestedCode) {
+  const lowerUrl = String(fileUrl || '').toLowerCase();
+  const codec = safeStr(doc && doc.type, 64).toLowerCase();
+  const reportedCode = safeStr((doc && (doc.playQuality || doc.qualityType)) || requestedCode, 16);
+
+  let type = 'mp3';
+  if (codec.includes('flac') || lowerUrl.includes('.flac')) type = 'flac';
+  else if (codec.includes('m4a') || codec.includes('aac') || lowerUrl.includes('.m4a')) type = 'm4a';
+  else if (codec.includes('ogg') || lowerUrl.includes('.ogg')) type = 'ogg';
+
+  let quality = 'standard';
+  let bitRate = 128;
+  if (type === 'flac' || reportedCode === '3' || reportedCode === '5') {
+    quality = 'lossless';
+    bitRate = 960;
+  } else if (reportedCode === '2') {
+    quality = 'high';
+    bitRate = 320;
+  }
+  return { type, quality, bitRate };
+}
+
+function collectSafePlaybackUrls(doc) {
+  if (!doc || typeof doc !== 'object') return [];
+  const raw = [
+    doc.fileURL,
+    doc.fileUrl,
+    ...(Array.isArray(doc.bakFileURls) ? doc.bakFileURls : []),
+    ...(Array.isArray(doc.bakFileUrls) ? doc.bakFileUrls : []),
+    doc.playURL,
+    doc.playUrl
+  ];
+  const out = [];
+  for (const item of raw) {
+    const safe = toSafeMediaUrl(item);
+    if (safe && !out.includes(safe)) out.push(safe);
+  }
+  return out;
+}
+
+export async function stream({ id, quality = 'high' }) {
+  requireSession();
+  const songId = safeStr(id, 128);
+  if (!songId) throw makeError('unavailable', 'Missing track ID');
+
+  const override = readSetting('quality');
+  const effectiveQuality = override || quality || 'high';
+  const qualityOrder =
+    effectiveQuality === 'lossless'
+      ? ['3', '2', '1']
+      : (effectiveQuality === 'high' ? ['2', '1'] : ['1']);
+
+  let previewFallback = null;
+  let lastError = null;
+
+  for (const qCode of qualityOrder) {
+    try {
+      const doc = await huaweiRequest('POST', '/music-play-service/v3/service/file/bycontentcode', {
+        body: { contentCode: songId, contentType: '1', qualityType: qCode },
+        auth: true
+      });
+      cacheLyricHint(songId, doc);
+      const urls = collectSafePlaybackUrls(doc);
+      if (urls.length === 0) continue;
+
+      const primaryUrl = urls[0];
+      const meta = detectStreamMeta(doc, primaryUrl, qCode);
+      if (isPreviewStream(doc, primaryUrl)) {
+        if (!previewFallback) {
+          previewFallback = { url: primaryUrl, ...meta };
+        }
+        continue;
+      }
+      return {
+        url: primaryUrl,
+        type: meta.type,
+        quality: meta.quality,
+        bitRate: meta.bitRate
+      };
+    } catch (err) {
+      if (err && err.code === 'signIn') throw err;
+      lastError = err;
+    }
+  }
+
+  if (previewFallback) {
+    return previewFallback;
+  }
+  throw lastError || makeError('unavailable', tr('This track requires a Huawei Music VIP membership or is unavailable in your region'));
+}
+
+async function fetchSafeText(url) {
+  const safe = toSafeMediaUrl(url);
+  if (!safe) return '';
+  try {
+    const res = await fetch(safe, { method: 'GET' });
+    if (!res.ok) return '';
+    return await res.text();
+  } catch (_) {
+    return '';
+  }
+}
+
+export async function lyrics({ id }) {
+  const songId = safeStr(id, 128);
+  if (!songId) return {};
+
+  let hint = lyricUrlCache.get(songId);
+  if (!hint || (!hint.hmrcUrl && !hint.detailChecked)) {
+    try {
+      const doc = await huaweiRequest('GET', '/music-metacontent-service/v1/service/song/detail/bysongcode', {
+        query: { songCode: songId }
+      });
+      const info = doc && doc.songInfo && typeof doc.songInfo === 'object' ? doc.songInfo : doc;
+      cacheLyricHint(songId, info, true);
+      hint = lyricUrlCache.get(songId);
+    } catch (_) {}
+  }
+
+  if (!hint || (!hint.hmrcUrl && !hint.lrcUrl)) {
+    return {};
+  }
+
+  const [hmrcRaw, lrcRaw] = await Promise.all([
+    hint.hmrcUrl ? fetchSafeText(hint.hmrcUrl) : Promise.resolve(''),
+    hint.lrcUrl ? fetchSafeText(hint.lrcUrl) : Promise.resolve('')
+  ]);
+
+  let lines = hmrcRaw ? parseHmrcLyrics(hmrcRaw) : [];
+  if (lines.length > 0 && lrcRaw) {
+    lines = mergeLrcSubtitles(lines, lrcRaw);
+  }
+
+  const out = {};
+  if (lrcRaw) out.lrc = lrcRaw;
+  if (lines.length > 0) out.lines = lines;
+  return out;
+}
+
+// ---------- Exported Home, Browse & Radio API ----------
+
+const GENRE_CATALOG = [
+  { slug: 'pop', titleKey: 'Mandarin Pop', descKey: 'Popular Mandarin hits and timeless favorites', query: '华语流行' },
+  { slug: 'cantopop', titleKey: 'Cantopop Classics', descKey: 'Timeless Cantonese classics', query: '粤语经典' },
+  { slug: 'folk', titleKey: 'Indie & Folk', descKey: 'Acoustic ballads and indie songwriting', query: '独立民谣' },
+  { slug: 'electronic', titleKey: 'Electronic & Chill', descKey: 'Electronic grooves and late-night chill', query: '电子轻音乐' },
+  { slug: 'classical', titleKey: 'Classical & OST', descKey: 'Orchestral works and film soundtracks', query: '影视原声 古典' },
+  { slug: 'acg', titleKey: 'ACG & Anime', descKey: 'Anime themes and game soundtracks', query: '动漫 ACG' }
+];
+
+async function resolveSimilarFromTrack(trackId, limit = 12) {
+  const songId = safeStr(trackId, 128);
+  if (!songId) return [];
+  try {
+    const doc = await huaweiRequest('GET', '/music-metacontent-service/v1/service/song/detail/bysongcode', {
+      query: { songCode: songId }
+    });
+    const info = doc && doc.songInfo && typeof doc.songInfo === 'object' ? doc.songInfo : {};
+    const ex = parseMaybeJson(info.contentExInfo);
+    const assoc = parseMaybeJson(ex.associations);
+    const rawIds = safeStr(assoc.similarTracks, 4096)
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0 && s !== songId);
+    if (rawIds.length === 0) return [];
+
+    const out = [];
+    const seen = new Set([songId]);
+    const picked = rawIds.slice(0, Math.min(limit, 15));
+    const batch = 5;
+    for (let i = 0; i < picked.length && out.length < limit; i += batch) {
+      const slice = picked.slice(i, i + batch);
+      const fetched = await Promise.all(slice.map(async (code) => {
+        try {
+          const d = await huaweiRequest('GET', '/music-metacontent-service/v1/service/song/detail/bysongcode', {
+            query: { songCode: code }
+          });
+          const sInfo = d && d.songInfo && typeof d.songInfo === 'object' ? d.songInfo : null;
+          return normalizeTrack(sInfo);
+        } catch (_) {
+          return null;
+        }
+      }));
+      for (const t of fetched) {
+        if (t && !seen.has(t.id)) {
+          seen.add(t.id);
+          out.push(t);
+        }
+      }
+    }
+    return out;
+  } catch (_) {
+    return [];
+  }
+}
+
+async function fetchGenreTracks(query, playlistIndex = 0, limit = 20) {
+  try {
+    const plRes = await search({ query, kind: 'playlists', offset: 0 });
+    const list = plRes.playlists || [];
+    if (list.length > 0) {
+      const picked = list[playlistIndex % list.length];
+      const detail = await fetchPublicPlaylist(picked.id);
+      if (detail.tracks && detail.tracks.length > 0) {
+        return detail.tracks.slice(0, limit);
+      }
+    }
+  } catch (_) {}
+  try {
+    const trackRes = await search({ query, kind: 'tracks', offset: 0 });
+    return (trackRes.tracks || []).slice(0, limit);
+  } catch (_) {
+    return [];
+  }
+}
+
+export async function home() {
+  const sections = [];
+  const session = getStoredSession();
+
+  let seedArtist = '';
+  let seedTrackId = '';
+
+  if (session) {
+    const [recentRes, plRes] = await Promise.all([
+      recent().catch(() => []),
+      playlists().catch(() => [])
+    ]);
+    if (recentRes.length > 0) {
+      sections.push({ title: tr('Recently Played'), tracks: recentRes.slice(0, 12) });
+      seedTrackId = recentRes[0].id;
+      if (recentRes[0].artists && recentRes[0].artists[0]) {
+        seedArtist = recentRes[0].artists[0].name;
+      }
+    }
+    if (plRes.length > 0) {
+      sections.push({ title: tr('Your Playlists'), playlists: plRes.slice(0, 12) });
+    }
+    if (seedTrackId) {
+      const simTracks = await resolveSimilarFromTrack(seedTrackId, 10);
+      if (simTracks.length > 0) {
+        sections.push({ title: tr('Similar to Your Listening'), tracks: simTracks });
+      }
+    }
+  }
+
+  const seedQuery = seedArtist || '华语经典';
+  const [featuredPl, popularTracks, featuredAlbums] = await Promise.all([
+    search({ query: '精选歌单', kind: 'playlists', offset: 0 }).catch(() => ({ playlists: [] })),
+    seedArtist
+      ? search({ query: seedArtist, kind: 'tracks', offset: 0 }).then((r) => r.tracks || []).catch(() => fetchGenreTracks('华语热歌', 0, 12))
+      : fetchGenreTracks('华语热歌', 0, 12),
+    search({ query: seedQuery, kind: 'albums', offset: 0 }).catch(() => ({ albums: [] }))
+  ]);
+
+  if (featuredPl.playlists && featuredPl.playlists.length > 0) {
+    sections.push({ title: tr('Featured Playlists'), playlists: featuredPl.playlists.slice(0, 10) });
+  }
+  if (popularTracks && popularTracks.length > 0) {
+    sections.push({ title: tr('Popular Tracks'), tracks: popularTracks.slice(0, 12) });
+  }
+  if (featuredAlbums.albums && featuredAlbums.albums.length > 0) {
+    sections.push({ title: tr('Featured Albums'), albums: featuredAlbums.albums.slice(0, 10) });
+  }
+
+  sections.push({
+    title: tr('Explore Genres'),
+    links: GENRE_CATALOG.map((g) => ({
+      title: tr(g.titleKey),
+      subtitle: tr(g.descKey),
+      page: `genre:${g.slug}`
+    }))
+  });
+
+  return { title: tr('Huawei Music'), sections };
+}
+
+export async function browse({ page = 'discover' } = {}) {
+  const key = safeStr(page, 128);
+  if (key.startsWith('genre:')) {
+    const slug = key.slice('genre:'.length);
+    const genre = GENRE_CATALOG.find((g) => g.slug === slug) || GENRE_CATALOG[0];
+    const [plRes, tracks, albumRes] = await Promise.all([
+      search({ query: genre.query, kind: 'playlists', offset: 0 }).catch(() => ({ playlists: [] })),
+      fetchGenreTracks(genre.query, 0, 20),
+      search({ query: genre.query, kind: 'albums', offset: 0 }).catch(() => ({ albums: [] }))
+    ]);
+    const sections = [];
+    if (plRes.playlists.length > 0) {
+      sections.push({ title: tr('Featured Playlists'), playlists: plRes.playlists.slice(0, 12) });
+    }
+    if (tracks.length > 0) {
+      sections.push({ title: tr('Popular Tracks'), tracks: tracks.slice(0, 20) });
+    }
+    if (albumRes.albums.length > 0) {
+      sections.push({ title: tr('Featured Albums'), albums: albumRes.albums.slice(0, 12) });
+    }
+    return {
+      title: tr(genre.titleKey),
+      subtitle: tr(genre.descKey),
+      sections
+    };
+  }
+
+  const [hotPl, cantopopPl, hotTracks] = await Promise.all([
+    search({ query: '华语热歌', kind: 'playlists', offset: 0 }).catch(() => ({ playlists: [] })),
+    search({ query: '经典老歌', kind: 'playlists', offset: 0 }).catch(() => ({ playlists: [] })),
+    fetchGenreTracks('新歌推荐', 0, 15)
+  ]);
+
+  const sections = [
+    {
+      title: tr('Explore Genres'),
+      links: GENRE_CATALOG.map((g) => ({
+        title: tr(g.titleKey),
+        subtitle: tr(g.descKey),
+        page: `genre:${g.slug}`
+      }))
+    }
+  ];
+  if (hotPl.playlists.length > 0) {
+    sections.push({ title: tr('Featured Playlists'), playlists: hotPl.playlists.slice(0, 12) });
+  }
+  if (hotTracks.length > 0) {
+    sections.push({ title: tr('Popular Tracks'), tracks: hotTracks.slice(0, 15) });
+  }
+  if (cantopopPl.playlists.length > 0) {
+    sections.push({ title: tr('Cantopop Classics'), playlists: cantopopPl.playlists.slice(0, 10) });
+  }
+  return { title: tr('Discover'), sections };
+}
+
+export async function stations() {
+  const list = [
+    {
+      id: 'personal',
+      name: tr('Personal Mix'),
+      description: tr('Tailored from your recent and liked Huawei Music tracks')
+    }
+  ];
+  for (const g of GENRE_CATALOG) {
+    list.push({
+      id: `genre:${g.slug}`,
+      name: tr(g.titleKey),
+      description: tr(g.descKey)
+    });
+  }
+  return list;
+}
+
+export async function stationNext({ id = 'personal' } = {}) {
+  const stationId = safeStr(id, 128) || 'personal';
+  let seen = stationSeenMap.get(stationId);
+  if (!seen) {
+    seen = new Set();
+    stationSeenMap.set(stationId, seen);
+  }
+  if (seen.size > 200) seen.clear();
+
+  const offset = stationCursorMap.get(stationId) || 0;
+  let candidates = [];
+
+  if (stationId === 'personal' && getStoredSession()) {
+    const seeds = await recent().catch(() => []);
+    let seedTrack = seeds[offset % Math.max(1, seeds.length)];
+    if (!seedTrack) {
+      const likedPage = await liked({ offset: 0 }).catch(() => ({ tracks: [] }));
+      seedTrack = likedPage.tracks[offset % Math.max(1, likedPage.tracks.length)];
+    }
+    if (seedTrack) {
+      candidates = await resolveSimilarFromTrack(seedTrack.id, 12);
+    }
+  }
+
+  if (candidates.length === 0) {
+    const slug = stationId.startsWith('genre:') ? stationId.slice('genre:'.length) : 'pop';
+    const genre = GENRE_CATALOG.find((g) => g.slug === slug) || GENRE_CATALOG[0];
+    candidates = await fetchGenreTracks(genre.query, offset, 25);
+  }
+
+  stationCursorMap.set(stationId, offset + 1);
+  const fresh = [];
+  for (const t of candidates) {
+    if (!t || !t.id || seen.has(t.id)) continue;
+    seen.add(t.id);
+    fresh.push(t);
+  }
+  return fresh.length > 0 ? fresh : candidates;
+}
