@@ -471,3 +471,79 @@ test('manualAuth exchanges loginCallback?ticket=... URL and rejects unrecognized
     globalThis.host.signInPrompt = origPrompt;
   }
 });
+
+test('filters offline tracks from similar recommendations and localizes offline stream errors', async () => {
+  resetMocks();
+  storage.set('hw_session_v1', {
+    token: 'VALID_TOK',
+    snsUserID: 'UID_1',
+    expireTime: '20991231235959',
+    updatedAt: Date.now()
+  });
+
+  fetchHandler = async (url) => {
+    if (url.includes('/recentlyplayed/query')) {
+      return jsonRes({
+        result: { resultCode: '000000' },
+        contentSimpleInfos: [
+          { contentID: 'SEED_1', contentName: '星河叹', status: '1', artistNames: ['黄龄'] }
+        ]
+      });
+    }
+    if (url.includes('/song/detail/bysongcode')) {
+      const code = new URL(url).searchParams.get('songCode');
+      if (code === 'SEED_1') {
+        return jsonRes({
+          result: { resultCode: '000000' },
+          songInfo: {
+            contentID: 'SEED_1',
+            contentName: '星河叹',
+            status: '1',
+            contentExInfo: JSON.stringify({
+              associations: {
+                similarTracks: 'OFF_0,GHOST_ID,REST_2,OK_1,OK_2'
+              }
+            })
+          }
+        });
+      }
+      if (code === 'OFF_0') {
+        return jsonRes({
+          result: { resultCode: '000000' },
+          songInfo: { contentID: 'OFF_0', contentName: '加速度', status: '0' }
+        });
+      }
+      if (code === 'REST_2') {
+        return jsonRes({
+          result: { resultCode: '000000' },
+          songInfo: { contentID: 'REST_2', contentName: '默', status: '2' }
+        });
+      }
+      if (code === 'GHOST_ID') {
+        return jsonRes({ result: { resultCode: '000000' } });
+      }
+      if (code === 'OK_1' || code === 'OK_2') {
+        return jsonRes({
+          result: { resultCode: '000000' },
+          songInfo: { contentID: code, contentName: `Online ${code}`, status: '1' }
+        });
+      }
+    }
+    if (url.includes('/music-play-service/v3/service/file/bycontentcode')) {
+      return jsonRes({
+        result: { resultCode: '200001', resultMessage: 'Content is offline!' }
+      });
+    }
+    return jsonRes({ result: { resultCode: '000000' }, playlistInfos: [], songSimpleInfos: [], albumInfos: [] });
+  };
+
+  const homeData = await plugin.home();
+  const simSec = homeData.sections.find((s) => s.title === 'Similar to Your Listening');
+  assert.ok(simSec, 'Expected similar tracks section');
+  assert.deepEqual(simSec.tracks.map((t) => t.id), ['OK_1', 'OK_2']);
+
+  await assert.rejects(
+    () => plugin.stream({ id: 'OFF_0', quality: 'high' }),
+    (err) => err && err.code === 'unavailable' && /no longer available on Huawei Music/i.test(err.message)
+  );
+});

@@ -36,6 +36,7 @@
   "Please sign in to Huawei Music first": "请先登录华为音乐账号",
   "Huawei Music session expired, please sign in again": "华为音乐登录态已过期，请重新登录",
   "This track requires a Huawei Music VIP membership or is unavailable in your region": "该曲目需要华为音乐会员权限或暂不可播放",
+  "This track is no longer available on Huawei Music": "该曲目在华为音乐已下架，暂不可播放",
   "Complete Huawei sign-in in your browser, then copy the redirected hms://redirect_uri?code=... URL into the plugin's Manual OAuth Callback setting and tap Sign In again.": "请在浏览器中完成华为账号登录，随后将跳转后的 hms://redirect_uri?code=... 或 loginCallback?ticket=... 链接粘贴到「手动回调链接 / 会话凭据」，点击「保存修改」后再点「登录」。",
   "A Huawei sign-in page has been opened in your browser.\n1. Complete Huawei sign-in and authorization (stopping on hms://redirect_uri?code=... or loginCallback?ticket=... is expected).\n2. Copy the full URL from your browser's address bar.\n3. Close this dialog, paste it into Plugin Settings -> Huawei Music -> Manual OAuth Callback / Session, click Save Changes, and sign-in will finish automatically (or click Sign In once more).": "已在浏览器打开华为账号登录页。\n1. 完成登录授权（停在 hms://redirect_uri?code=... 或 loginCallback?ticket=... 均正常，两者都支持）；\n2. 复制浏览器地址栏中的完整链接；\n3. 关闭此弹窗，打开「插件设置 → 华为音乐 → 手动回调链接 / 会话凭据」粘贴该链接，务必点击下方「保存修改」，将自动完成登录（若未自动登录，再点一次「登录」）。",
   "Unrecognized callback URL. Paste the full hms://redirect_uri?code=... or loginCallback?ticket=... URL.": "未识别的回调链接，请粘贴完整的 hms://redirect_uri?code=... 或 loginCallback?ticket=... 链接。"

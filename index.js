@@ -853,6 +853,23 @@ function cacheLyricHint(trackId, raw, detailChecked = false) {
   trimLru(lyricUrlCache, 240);
 }
 
+function isTrackOnline(raw) {
+  if (!raw || typeof raw !== 'object') return false;
+  const inner =
+    (raw.songSimpleInfo && typeof raw.songSimpleInfo === 'object')
+      ? raw.songSimpleInfo
+      : ((raw.songInfo && typeof raw.songInfo === 'object') ? raw.songInfo : raw);
+  const statusVal =
+    inner.status !== undefined && inner.status !== null
+      ? inner.status
+      : (raw.status !== undefined && raw.status !== null ? raw.status : '');
+  const status = String(statusVal).trim();
+  // Huawei Music marks online tracks as status="1"; "0" is offline/delisted and "2" is unavailable.
+  // Allow omitted status so endpoints that do not return it remain compatible.
+  if (status.length === 0) return true;
+  return status === '1';
+}
+
 function normalizeTrack(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const inner =
@@ -1895,6 +1912,10 @@ export async function stream({ id, quality = 'high' }) {
   if (previewFallback) {
     return previewFallback;
   }
+  const lastMsg = lastError && lastError.message ? String(lastError.message) : '';
+  if (/offline|off\s*shelf|removed|delist/i.test(lastMsg)) {
+    throw makeError('unavailable', tr('This track is no longer available on Huawei Music'));
+  }
   throw lastError || makeError('unavailable', tr('This track requires a Huawei Music VIP membership or is unavailable in your region'));
 }
 
@@ -1975,8 +1996,9 @@ async function resolveSimilarFromTrack(trackId, limit = 12) {
 
     const out = [];
     const seen = new Set([songId]);
-    const picked = rawIds.slice(0, Math.min(limit, 15));
-    const batch = 5;
+    const scanMax = Math.min(rawIds.length, Math.max(limit * 3, 30));
+    const picked = rawIds.slice(0, scanMax);
+    const batch = 6;
     for (let i = 0; i < picked.length && out.length < limit; i += batch) {
       const slice = picked.slice(i, i + batch);
       const fetched = await Promise.all(slice.map(async (code) => {
@@ -1985,6 +2007,7 @@ async function resolveSimilarFromTrack(trackId, limit = 12) {
             query: { songCode: code }
           });
           const sInfo = d && d.songInfo && typeof d.songInfo === 'object' ? d.songInfo : null;
+          if (!sInfo || !isTrackOnline(sInfo)) return null;
           return normalizeTrack(sInfo);
         } catch (_) {
           return null;
@@ -1994,6 +2017,7 @@ async function resolveSimilarFromTrack(trackId, limit = 12) {
         if (t && !seen.has(t.id)) {
           seen.add(t.id);
           out.push(t);
+          if (out.length >= limit) break;
         }
       }
     }
