@@ -408,3 +408,66 @@ test('desktop fallback waits with signInPrompt and resolves when manualAuth call
     globalThis.host.signInPrompt = origPrompt;
   }
 });
+
+test('manualAuth exchanges loginCallback?ticket=... URL and rejects unrecognized URLs clearly', async () => {
+  resetMocks();
+  const origOpenURL = globalThis.host.openURL;
+  const origPrompt = globalThis.host.signInPrompt;
+  let openedUrl = '';
+  globalThis.host.openURL = (u) => { openedUrl = u; };
+  globalThis.host.signInPrompt = () => {};
+  mockWebSignIn = async () => {
+    throw new Error("webSignIn needs the names of the cookies that say it's done, as until");
+  };
+
+  let ajaxLoginBody = '';
+  fetchHandler = async (url, init) => {
+    if (url === 'https://oauth-login1.cloud.huawei.com/oauth2/ajax/login') {
+      assert.equal(init.headers.interfaceVersion, 'v3');
+      ajaxLoginBody = String(init.body || '');
+      const state = new URL(openedUrl).searchParams.get('state');
+      return jsonRes({
+        isSuccess: 'true',
+        code: `hms://redirect_uri?code=CODE_FROM_TICKET&state=${state}`
+      });
+    }
+    if (url.includes('/oauth2/v3/token')) {
+      assert.ok(String(init.body || '').includes('code=CODE_FROM_TICKET'));
+      return jsonRes({ access_token: 'AT_FROM_TICKET', expires_in: 3600 });
+    }
+    if (url.includes('/userinfo/loginex')) {
+      return jsonRes({
+        result: { resultCode: '000000' },
+        token: 'TICKET_TOK',
+        snsUserID: 'TICKET_UID',
+        expireTime: '20991231235959'
+      });
+    }
+    if (url.includes('/subscription/detail')) {
+      return jsonRes({ result: { resultCode: '000000' }, domainSubInfos: [] });
+    }
+    throw new Error('Unexpected URL: ' + url);
+  };
+
+  try {
+    const signInPromise = plugin.signIn();
+    await new Promise((r) => setTimeout(r, 80));
+    const state = new URL(openedUrl).searchParams.get('state');
+    const loginCallbackUrl =
+      `https://oauth-login1.cloud.huawei.com/oauth2/v3/loginCallback?client_id=101444301&state=${state}&ticket=1ST-MOCK-TICKET-cas&siteID=1&countryCode=CN`;
+    settings.set('manualAuth', loginCallbackUrl);
+    await plugin.setSetting({ key: 'manualAuth', value: loginCallbackUrl });
+
+    const acc = await signInPromise;
+    assert.equal(acc.id, 'TICKET_UID');
+    assert.ok(ajaxLoginBody.includes('ticket=1ST-MOCK-TICKET-cas'));
+
+    // Unrecognized URL should fail with explicit guidance rather than silently restarting browser OAuth
+    resetMocks();
+    settings.set('manualAuth', 'https://example.com/not-a-callback');
+    await assert.rejects(() => plugin.signIn(), /Unrecognized callback URL/i);
+  } finally {
+    globalThis.host.openURL = origOpenURL;
+    globalThis.host.signInPrompt = origPrompt;
+  }
+});

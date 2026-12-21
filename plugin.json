@@ -1,7 +1,7 @@
 {
   "id": "huawei-music",
   "name": "Huawei Music",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "minAppVersion": "0.0.1",
   "main": "index.js",
   "icon": "icon.svg",
@@ -10,6 +10,7 @@
     "network": [
       "oauth-login.platform.hicloud.com",
       "oauth-login.cloud.huawei.com",
+      "oauth-login1.cloud.huawei.com",
       "api-drcn.music.dbankcloud.cn",
       "*.dbankcdn.cn",
       "*.tingmall.com",

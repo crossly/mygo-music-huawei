@@ -401,6 +401,11 @@ function decodeJwtPayload(jwt) {
   }
 }
 
+const ALLOWED_LOGIN_CALLBACK_HOSTS = new Set([
+  'oauth-login.cloud.huawei.com',
+  'oauth-login1.cloud.huawei.com'
+]);
+
 function parseAuthCallback(rawInput) {
   const text = safeStr(rawInput, 8192);
   if (!text) return { kind: 'empty' };
@@ -423,15 +428,17 @@ function parseAuthCallback(rawInput) {
         return { kind: 'accessToken', accessToken, idToken: safeStr(obj.id_token || obj.idToken, 8192) };
       }
     } catch (_) {}
+    return { kind: 'unrecognized' };
   }
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(text) || text.startsWith('?') || text.includes('code=') || text.includes('access_token=')) {
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(text) || text.startsWith('?') || text.includes('code=') || text.includes('access_token=') || text.includes('ticket=')) {
+    let parsedUrl = null;
     let params = null;
     try {
       const normalized = text.startsWith('?') ? 'https://callback.local/' + text : text;
-      const parsed = new URL(normalized);
-      params = new URLSearchParams(parsed.search);
-      if (parsed.hash && parsed.hash.length > 1) {
-        const hp = new URLSearchParams(parsed.hash.slice(1));
+      parsedUrl = new URL(normalized);
+      params = new URLSearchParams(parsedUrl.search);
+      if (parsedUrl.hash && parsedUrl.hash.length > 1) {
+        const hp = new URLSearchParams(parsedUrl.hash.slice(1));
         hp.forEach((v, k) => {
           if (!params.has(k)) params.set(k, v);
         });
@@ -447,12 +454,30 @@ function parseAuthCallback(rawInput) {
     if (code) {
       return { kind: 'code', code, state: safeStr(params.get('state'), 256) };
     }
+    const ticket = safeStr(params.get('ticket'), 2048);
+    if (ticket && parsedUrl && parsedUrl.pathname === '/oauth2/v3/loginCallback') {
+      const hostName = safeStr(parsedUrl.hostname, 128).toLowerCase();
+      if (ALLOWED_LOGIN_CALLBACK_HOSTS.has(hostName)) {
+        return {
+          kind: 'ticket',
+          ticket,
+          host: hostName,
+          query: parsedUrl.search.replace(/^\?/, ''),
+          state: safeStr(params.get('state'), 256),
+          referer: parsedUrl.href
+        };
+      }
+    }
     const accessToken = safeStr(params.get('access_token') || params.get('accessToken'), 4096);
     if (accessToken) {
       return { kind: 'accessToken', accessToken, idToken: safeStr(params.get('id_token') || params.get('idToken'), 8192) };
     }
+    return { kind: 'unrecognized' };
   }
-  return { kind: 'accessToken', accessToken: text, idToken: '' };
+  if (!text.includes('://') && !/\s/.test(text) && text.length >= 20) {
+    return { kind: 'accessToken', accessToken: text, idToken: '' };
+  }
+  return { kind: 'unrecognized' };
 }
 
 async function fetchVipSummary(token) {
@@ -554,7 +579,49 @@ async function exchangeAuthCode(code, verifier, redirectUri) {
 }
 
 const MANUAL_WAIT_PROMPT =
-  "A Huawei sign-in page has been opened in your browser.\n1. Complete Huawei sign-in and authorization (stopping on hms://redirect_uri?code=... is expected).\n2. Copy the full URL from your browser's address bar.\n3. Close this dialog and paste it into Plugin Settings -> Huawei Music -> Manual OAuth Callback / Session. Sign-in finishes automatically (or click Sign In once more).";
+  "A Huawei sign-in page has been opened in your browser.\n1. Complete Huawei sign-in and authorization (stopping on hms://redirect_uri?code=... or loginCallback?ticket=... is expected).\n2. Copy the full URL from your browser's address bar.\n3. Close this dialog, paste it into Plugin Settings -> Huawei Music -> Manual OAuth Callback / Session, click Save Changes, and sign-in will finish automatically (or click Sign In once more).";
+
+async function exchangeLoginTicket(ticketParsed) {
+  const endpoint = `https://${ticketParsed.host}/oauth2/ajax/login`;
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      'interfaceVersion': 'v3',
+      'fromLoginAuth': 'false',
+      'Origin': `https://${ticketParsed.host}`,
+      'Referer': ticketParsed.referer
+    },
+    body: ticketParsed.query
+  });
+  const text = await res.text();
+  let doc = null;
+  try {
+    doc = JSON.parse(text);
+  } catch (_) {}
+  if (!res.ok || !doc) {
+    let detail = `HTTP ${res.status}`;
+    if (doc && doc.errorMessage) {
+      try {
+        const inner = JSON.parse(doc.errorMessage);
+        detail = safeStr(inner.error_description || inner.error || doc.errorMessage, 200);
+      } catch (_) {
+        detail = safeStr(doc.errorMessage, 200);
+      }
+    }
+    throw makeError('signIn', `loginCallback ticket exchange failed: ${detail}`);
+  }
+  const returnedCodeUrl = safeStr(doc.code, 4096);
+  if (!returnedCodeUrl) {
+    const errMsg = safeStr(doc.errorMessage, 200);
+    throw makeError('signIn', errMsg || tr('Unrecognized callback URL. Paste the full hms://redirect_uri?code=... or loginCallback?ticket=... URL.'));
+  }
+  const parsed = parseAuthCallback(returnedCodeUrl);
+  if (parsed.kind === 'code' && parsed.code) {
+    return parsed;
+  }
+  throw makeError('signIn', tr('Unrecognized callback URL. Paste the full hms://redirect_uri?code=... or loginCallback?ticket=... URL.'));
+}
 
 function hashCredential(raw) {
   return bytesToHex(sha256Bytes(safeStr(raw, 8192))).slice(0, 32);
@@ -604,6 +671,26 @@ async function applyManualCredential(rawText) {
     storeSet(SESSION_KEY, session);
     storeSet(PENDING_AUTH_KEY, null);
     return { id: session.snsUserID, name: session.accountName };
+  }
+  if (parsed.kind === 'unrecognized') {
+    throw makeError('signIn', tr('Unrecognized callback URL. Paste the full hms://redirect_uri?code=... or loginCallback?ticket=... URL.'));
+  }
+  if (parsed.kind === 'ticket') {
+    const pending = storeGet(PENDING_AUTH_KEY);
+    if (!pending || typeof pending !== 'object' || !pending.verifier) {
+      throw makeError('signIn', 'Missing pending OAuth verifier; please start sign-in again');
+    }
+    const exchanged = await exchangeLoginTicket(parsed);
+    if (pending.state && exchanged.state && pending.state !== exchanged.state) {
+      throw makeError('signIn', 'OAuth state mismatch');
+    }
+    const acc = await exchangeAuthCode(exchanged.code, String(pending.verifier), safeStr(pending.redirectUri, 256) || OAUTH_REDIRECT_URI);
+    const saved = getStoredSession();
+    if (saved) {
+      saved.sourceManualHash = sourceManualHash;
+      storeSet(SESSION_KEY, saved);
+    }
+    return acc;
   }
   if (parsed.kind === 'code') {
     const pending = storeGet(PENDING_AUTH_KEY);
@@ -1096,7 +1183,10 @@ export async function signIn() {
     }
     const pending = storeGet(PENDING_AUTH_KEY);
     const parsedManual = parseAuthCallback(initialManual.clean);
-    if (parsedManual.kind !== 'code' || (pending && pending.verifier)) {
+    if (parsedManual.kind === 'unrecognized') {
+      throw makeError('signIn', tr('Unrecognized callback URL. Paste the full hms://redirect_uri?code=... or loginCallback?ticket=... URL.'));
+    }
+    if ((parsedManual.kind !== 'code' && parsedManual.kind !== 'ticket') || (pending && pending.verifier)) {
       const applied = await applyManualCredential(initialManual.clean);
       if (applied) return applied;
     }
