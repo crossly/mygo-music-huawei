@@ -351,3 +351,60 @@ test('playlist CRUD and favorites hit verified Huawei endpoints', async () => {
   assert.ok(calls.some((c) => c.url.includes('/playlist/delete')));
   assert.ok(calls.some((c) => c.url.includes('/favorite/delete') && c.body.contentID === '1082313'));
 });
+
+test('desktop fallback waits with signInPrompt and resolves when manualAuth callback is pasted', async () => {
+  resetMocks();
+  let openedUrl = '';
+  let promptText = '';
+  const origOpenURL = globalThis.host.openURL;
+  const origPrompt = globalThis.host.signInPrompt;
+  globalThis.host.openURL = (u) => { openedUrl = u; };
+  globalThis.host.signInPrompt = (p) => { promptText = p.text; };
+  mockWebSignIn = async () => {
+    throw new Error("webSignIn needs the names of the cookies that say it's done, as until");
+  };
+
+  let tokenExchangeCalls = 0;
+  fetchHandler = async (url) => {
+    if (url.includes('/oauth2/v3/token')) {
+      tokenExchangeCalls++;
+      return jsonRes({ access_token: 'AT_DESKTOP', expires_in: 3600 });
+    }
+    if (url.includes('/userinfo/loginex')) {
+      return jsonRes({
+        result: { resultCode: '000000' },
+        token: 'DESKTOP_TOK',
+        snsUserID: 'DESKTOP_UID',
+        expireTime: '20991231235959'
+      });
+    }
+    if (url.includes('/subscription/detail')) {
+      return jsonRes({ result: { resultCode: '000000' }, domainSubInfos: [] });
+    }
+    throw new Error('Unexpected URL: ' + url);
+  };
+
+  try {
+    const signInPromise = plugin.signIn();
+    await new Promise((r) => setTimeout(r, 80));
+    assert.ok(openedUrl.includes('oauth-login.platform.hicloud.com'));
+    assert.ok(promptText.includes('hms://redirect_uri'));
+
+    const state = new URL(openedUrl).searchParams.get('state');
+    const cbUrl = `hms://redirect_uri?code=DESK_CODE_1&state=${state}`;
+    settings.set('manualAuth', cbUrl);
+    await plugin.setSetting({ key: 'manualAuth', value: cbUrl });
+
+    const acc = await signInPromise;
+    assert.equal(acc.id, 'DESKTOP_UID');
+    assert.equal(tokenExchangeCalls, 1);
+
+    // Clicking signIn again with the same already-applied callback must not re-exchange the consumed code
+    const accAgain = await plugin.signIn();
+    assert.equal(accAgain.id, 'DESKTOP_UID');
+    assert.equal(tokenExchangeCalls, 1);
+  } finally {
+    globalThis.host.openURL = origOpenURL;
+    globalThis.host.signInPrompt = origPrompt;
+  }
+});

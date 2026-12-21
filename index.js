@@ -299,7 +299,9 @@ function getStoredSession() {
     accountName: safeStr(raw.accountName, 120),
     avatarUrl: safeStr(raw.avatarUrl, 512),
     vipPlan: safeStr(raw.vipPlan, 80),
-    isVip: Boolean(raw.isVip)
+    isVip: Boolean(raw.isVip),
+    sourceManualHash: safeStr(raw.sourceManualHash, 64),
+    updatedAt: Number(raw.updatedAt) || 0
   };
 }
 
@@ -551,11 +553,38 @@ async function exchangeAuthCode(code, verifier, redirectUri) {
   return completeWithAccessToken(String(doc.access_token), safeStr(doc.id_token, 8192));
 }
 
+const MANUAL_WAIT_PROMPT =
+  "A Huawei sign-in page has been opened in your browser.\n1. Complete Huawei sign-in and authorization (stopping on hms://redirect_uri?code=... is expected).\n2. Copy the full URL from your browser's address bar.\n3. Close this dialog and paste it into Plugin Settings -> Huawei Music -> Manual OAuth Callback / Session. Sign-in finishes automatically (or click Sign In once more).";
+
+function hashCredential(raw) {
+  return bytesToHex(sha256Bytes(safeStr(raw, 8192))).slice(0, 32);
+}
+
+function getManualAuthStatus(rawText) {
+  const clean = safeStr(rawText, 8192);
+  if (!clean) return { empty: true, hash: '' };
+  return { empty: false, hash: hashCredential(clean), clean };
+}
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function applyManualCredential(rawText) {
-  const parsed = parseAuthCallback(rawText);
+  const clean = safeStr(rawText, 8192);
+  const parsed = parseAuthCallback(clean);
   if (parsed.kind === 'empty') return null;
   if (parsed.kind === 'error') {
     throw makeError('signIn', parsed.description || parsed.error || 'Authorization denied');
+  }
+  const sourceManualHash = hashCredential(clean);
+  const existing = getStoredSession();
+  if (existing && existing.sourceManualHash && existing.sourceManualHash === sourceManualHash) {
+    return {
+      id: existing.snsUserID,
+      name: existing.accountName || tr('Huawei Music Account'),
+      ...(existing.avatarUrl ? { imageUrl: existing.avatarUrl } : {})
+    };
   }
   if (parsed.kind === 'session') {
     const vip = await fetchVipSummary(parsed.token);
@@ -569,6 +598,7 @@ async function applyManualCredential(rawText) {
       avatarUrl: '',
       vipPlan: vip.vipPlan,
       isVip: vip.isVip,
+      sourceManualHash,
       updatedAt: Date.now()
     };
     storeSet(SESSION_KEY, session);
@@ -583,10 +613,22 @@ async function applyManualCredential(rawText) {
     if (pending.state && parsed.state && pending.state !== parsed.state) {
       throw makeError('signIn', 'OAuth state mismatch');
     }
-    return exchangeAuthCode(parsed.code, String(pending.verifier), safeStr(pending.redirectUri, 256) || OAUTH_REDIRECT_URI);
+    const acc = await exchangeAuthCode(parsed.code, String(pending.verifier), safeStr(pending.redirectUri, 256) || OAUTH_REDIRECT_URI);
+    const saved = getStoredSession();
+    if (saved) {
+      saved.sourceManualHash = sourceManualHash;
+      storeSet(SESSION_KEY, saved);
+    }
+    return acc;
   }
   if (parsed.kind === 'accessToken') {
-    return completeWithAccessToken(parsed.accessToken, parsed.idToken || '');
+    const acc = await completeWithAccessToken(parsed.accessToken, parsed.idToken || '');
+    const saved = getStoredSession();
+    if (saved) {
+      saved.sourceManualHash = sourceManualHash;
+      storeSet(SESSION_KEY, saved);
+    }
+    return acc;
   }
   return null;
 }
@@ -995,10 +1037,69 @@ function parseHasNextPage(val, rawCount, limit) {
 
 // ---------- Exported Auth API ----------
 
+let activeSignInWaitSeq = 0;
+
+async function waitForDesktopCallback(startSessionUpdatedAt, initialManualHash, mySeq) {
+  if (typeof host !== 'undefined' && host && typeof host.signInPrompt === 'function') {
+    try {
+      host.signInPrompt({ text: tr(MANUAL_WAIT_PROMPT) });
+    } catch (_) {}
+  }
+
+  const deadline = Date.now() + 260000;
+  let lastAttemptedManualHash = initialManualHash;
+  let lastErrorMsg = '';
+
+  while (Date.now() < deadline && activeSignInWaitSeq === mySeq) {
+    await sleepMs(800);
+    if (activeSignInWaitSeq !== mySeq) break;
+
+    const currentSession = getStoredSession();
+    if (currentSession && Number(currentSession.updatedAt || 0) > startSessionUpdatedAt) {
+      return {
+        id: currentSession.snsUserID,
+        name: currentSession.accountName || tr('Huawei Music Account'),
+        ...(currentSession.avatarUrl ? { imageUrl: currentSession.avatarUrl } : {})
+      };
+    }
+
+    const manualState = getManualAuthStatus(readSetting('manualAuth'));
+    if (!manualState.empty && manualState.hash !== lastAttemptedManualHash) {
+      lastAttemptedManualHash = manualState.hash;
+      try {
+        const applied = await applyManualCredential(manualState.clean);
+        if (applied) return applied;
+      } catch (err) {
+        lastErrorMsg = err && err.message ? String(err.message) : String(err);
+        if (typeof host !== 'undefined' && host && typeof host.signInPrompt === 'function') {
+          try {
+            host.signInPrompt({ text: `${lastErrorMsg}\n\n${tr(MANUAL_WAIT_PROMPT)}` });
+          } catch (_) {}
+        }
+      }
+    }
+  }
+
+  throw makeError('signIn', lastErrorMsg || tr(MANUAL_WAIT_PROMPT));
+}
+
 export async function signIn() {
-  const manual = readSetting('manualAuth');
-  if (manual) {
-    return applyManualCredential(manual);
+  const initialManual = getManualAuthStatus(readSetting('manualAuth'));
+  const existingBefore = getStoredSession();
+  if (!initialManual.empty) {
+    if (existingBefore && existingBefore.sourceManualHash === initialManual.hash) {
+      return {
+        id: existingBefore.snsUserID,
+        name: existingBefore.accountName || tr('Huawei Music Account'),
+        ...(existingBefore.avatarUrl ? { imageUrl: existingBefore.avatarUrl } : {})
+      };
+    }
+    const pending = storeGet(PENDING_AUTH_KEY);
+    const parsedManual = parseAuthCallback(initialManual.clean);
+    if (parsedManual.kind !== 'code' || (pending && pending.verifier)) {
+      const applied = await applyManualCredential(initialManual.clean);
+      if (applied) return applied;
+    }
   }
 
   const pkce = createPkce();
@@ -1023,9 +1124,12 @@ export async function signIn() {
   authUrl.searchParams.set('ui_locales', 'zh-cn');
 
   const finalAuthUrl = authUrl.toString();
+  const startSessionUpdatedAt = existingBefore ? Number(existingBefore.updatedAt || 0) : 0;
+  const mySeq = ++activeSignInWaitSeq;
 
   if (typeof host !== 'undefined' && host && typeof host.webSignIn === 'function') {
     let result;
+    let webSignInFailed = false;
     try {
       result = await host.webSignIn({
         url: finalAuthUrl,
@@ -1038,43 +1142,37 @@ export async function signIn() {
       if (/cancel/i.test(msg) || /superseded/i.test(msg)) {
         throw makeError('signIn', msg);
       }
-      // Fallback for upstream desktop hosts without redirectPrefix support
-      if (typeof host.openURL === 'function') {
-        try { host.openURL(finalAuthUrl); } catch (_) {}
-      }
-      if (typeof host.signInPrompt === 'function') {
-        host.signInPrompt({
-          text: tr('Complete Huawei sign-in in your browser, then copy the redirected hms://redirect_uri?code=... URL into the plugin\'s Manual OAuth Callback setting and tap Sign In again.')
-        });
-      }
-      throw makeError('signIn', tr('Complete Huawei sign-in in your browser, then copy the redirected hms://redirect_uri?code=... URL into the plugin\'s Manual OAuth Callback setting and tap Sign In again.'));
+      webSignInFailed = true;
     }
 
-    const callbackUrl =
-      (result && typeof result === 'object' && safeStr(result.redirectUrl || result.url, 4096)) ||
-      (typeof result === 'string' ? safeStr(result, 4096) : '');
-    if (callbackUrl && callbackUrl.toLowerCase().startsWith(OAUTH_REDIRECT_URI)) {
-      const parsed = parseAuthCallback(callbackUrl);
-      if (parsed.kind === 'error') {
-        throw makeError('signIn', parsed.description || parsed.error || 'Authorization denied');
+    if (!webSignInFailed) {
+      const callbackUrl =
+        (result && typeof result === 'object' && safeStr(result.redirectUrl || result.url, 4096)) ||
+        (typeof result === 'string' ? safeStr(result, 4096) : '');
+      if (callbackUrl && callbackUrl.toLowerCase().startsWith(OAUTH_REDIRECT_URI)) {
+        const parsed = parseAuthCallback(callbackUrl);
+        if (parsed.kind === 'error') {
+          throw makeError('signIn', parsed.description || parsed.error || 'Authorization denied');
+        }
+        if (parsed.kind !== 'code' || !parsed.code) {
+          throw makeError('signIn', 'Missing authorization code in Huawei callback');
+        }
+        if (parsed.state && parsed.state !== state) {
+          throw makeError('signIn', 'OAuth state mismatch');
+        }
+        return exchangeAuthCode(parsed.code, pkce.verifier, OAUTH_REDIRECT_URI);
       }
-      if (parsed.kind !== 'code' || !parsed.code) {
-        throw makeError('signIn', 'Missing authorization code in Huawei callback');
-      }
-      if (parsed.state && parsed.state !== state) {
-        throw makeError('signIn', 'OAuth state mismatch');
-      }
-      return exchangeAuthCode(parsed.code, pkce.verifier, OAUTH_REDIRECT_URI);
     }
   }
 
   if (typeof host !== 'undefined' && host && typeof host.openURL === 'function') {
-    host.openURL(finalAuthUrl);
+    try { host.openURL(finalAuthUrl); } catch (_) {}
   }
-  throw makeError('signIn', tr('Complete Huawei sign-in in your browser, then copy the redirected hms://redirect_uri?code=... URL into the plugin\'s Manual OAuth Callback setting and tap Sign In again.'));
+  return waitForDesktopCallback(startSessionUpdatedAt, initialManual.hash, mySeq);
 }
 
 export async function signOut() {
+  activeSignInWaitSeq++;
   storeSet(SESSION_KEY, null);
   storeSet(PENDING_AUTH_KEY, null);
   likeStateCache.clear();
