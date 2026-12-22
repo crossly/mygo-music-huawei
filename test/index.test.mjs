@@ -327,6 +327,12 @@ test('playlist CRUD and favorites hit verified Huawei endpoints', async () => {
     if (url.includes('/playlist/create')) {
       return jsonRes({ result: { resultCode: '000000' }, playListID: 'PL_NEW_1' });
     }
+    if (url.includes('/favorite/simple/all')) {
+      return jsonRes({
+        result: { resultCode: '000000' },
+        favoriteInfos: [{ contentID: '1082313', contentName: '稻香' }]
+      });
+    }
     if (url.includes('/favorite/simple/exist')) {
       return jsonRes({ result: { resultCode: '000000' }, exist: '1' });
     }
@@ -716,4 +722,62 @@ test('retries transient 990000 System error with backoff and fails fast across s
     (err) => err && err.code === 'network' && /temporarily busy/i.test(err.message)
   );
   assert.equal(streamAttempts, 3, 'Must not amplify 990000 across all 5 quality tiers');
+});
+
+test('isLiked batches into 1 favorite/simple/all call and stops immediately on 990000 with zero retries', async () => {
+  resetMocks();
+  storage.set('hw_session_v1', {
+    token: 'VALID_TOK_FOR_ISLIKED_TEST',
+    snsUserID: 'UID_LIKED_1',
+    expireTime: '20991231235959',
+    updatedAt: Date.now()
+  });
+
+  // Reset cached liked set via signOut then re-seed session
+  await plugin.signOut();
+  storage.set('hw_session_v1', {
+    token: 'VALID_TOK_FOR_ISLIKED_TEST',
+    snsUserID: 'UID_LIKED_1',
+    expireTime: '20991231235959',
+    updatedAt: Date.now()
+  });
+
+  let callCount = 0;
+  fetchHandler = async (url) => {
+    callCount++;
+    assert.ok(url.includes('/favorite/simple/all'), 'Expected batched favorite/simple/all, got ' + url);
+    return jsonRes({
+      result: { resultCode: '000000' },
+      favoriteInfos: [{ contentID: 'S_2', contentName: 'Track 2' }, { contentID: 'S_10', contentName: 'Track 10' }]
+    });
+  };
+  const ids = Array.from({ length: 20 }, (_, i) => `S_${i + 1}`);
+  const map1 = await plugin.isLiked({ ids });
+  assert.equal(callCount, 1, 'Expected exactly 1 network call for 20 track IDs');
+  assert.equal(map1.S_2, true);
+  assert.equal(map1.S_10, true);
+  assert.equal(map1.S_1, false);
+
+  // Subsequent lookup hits warm cache with 0 network calls
+  const map2 = await plugin.isLiked({ ids: ['S_2', 'S_5'] });
+  assert.equal(callCount, 1, 'Expected cache hit with 0 extra network calls');
+  assert.equal(map2.S_2, true);
+  assert.equal(map2.S_5, false);
+
+  // Reset cache and verify 990000 fails fast with 1 attempt (no retry storm)
+  await plugin.signOut();
+  storage.set('hw_session_v1', {
+    token: 'VALID_TOK_FOR_ISLIKED_TEST',
+    snsUserID: 'UID_LIKED_1',
+    expireTime: '20991231235959',
+    updatedAt: Date.now()
+  });
+  let stormCalls = 0;
+  fetchHandler = async () => {
+    stormCalls++;
+    return jsonRes({ result: { resultCode: '990000', resultMessage: 'System error!' } });
+  };
+  const map3 = await plugin.isLiked({ ids });
+  assert.equal(stormCalls, 1, 'isLiked must not retry-storm on 990000');
+  assert.equal(map3.S_1, false);
 });

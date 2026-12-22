@@ -25,6 +25,13 @@ const AUTH_FAILURE_CODES = new Set([
 const trackMetaCache = new Map();
 const lyricUrlCache = new Map();
 const likeStateCache = new Map();
+const likedIdSet = new Set();
+let likedSetAt = 0;
+let likedSetComplete = false;
+let likedSetInflight = null;
+let transientCooldownUntil = 0;
+const LIKED_SET_TTL_MS = 2 * 60 * 1000;
+const TRANSIENT_COOLDOWN_MS = 15 * 1000;
 const stationCursorMap = new Map();
 const stationSeenMap = new Map();
 let rngCounter = 0;
@@ -339,7 +346,7 @@ function delayMs(ms) {
 
 const TRANSIENT_RETRY_DELAYS_MS = [400, 1000];
 
-async function huaweiRequest(method, path, { query, body, auth = false, token, clearSessionOnAuthError = false } = {}) {
+async function huaweiRequest(method, path, { query, body, auth = false, token, clearSessionOnAuthError = false, retry = true } = {}) {
   let effectiveToken = token || '';
   if (auth && !effectiveToken) {
     effectiveToken = requireSession().token;
@@ -365,7 +372,7 @@ async function huaweiRequest(method, path, { query, body, auth = false, token, c
     }
   }
 
-  const maxAttempts = 1 + TRANSIENT_RETRY_DELAYS_MS.length;
+  const maxAttempts = retry ? (1 + TRANSIENT_RETRY_DELAYS_MS.length) : 1;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     const headers = {
       'Authorization': buildDigestHeader(effectiveToken),
@@ -396,11 +403,12 @@ async function huaweiRequest(method, path, { query, body, auth = false, token, c
 
     const ok = res.status >= 200 && res.status < 300 && !(data && data.error !== undefined) && code === '000000';
     if (ok) {
+      transientCooldownUntil = 0;
       return data;
     }
 
     const isTransient = code === '990000' || res.status === 502 || res.status === 503 || res.status === 504;
-    if (isTransient && attempt < TRANSIENT_RETRY_DELAYS_MS.length) {
+    if (isTransient && retry && attempt < TRANSIENT_RETRY_DELAYS_MS.length) {
       logWarn(
         `transient error on ${method} ${path} status=${res.status} code=${code || 'none'} retry=${attempt + 1}/${TRANSIENT_RETRY_DELAYS_MS.length}`
       );
@@ -425,6 +433,7 @@ async function huaweiRequest(method, path, { query, body, auth = false, token, c
       );
     }
     if (isTransient) {
+      transientCooldownUntil = Date.now() + TRANSIENT_COOLDOWN_MS;
       const busyErr = makeError('network', tr('Huawei Music service is temporarily busy, please try again shortly'));
       busyErr.transientBusy = true;
       throw busyErr;
@@ -1333,6 +1342,11 @@ export async function signOut() {
   storeSet(SESSION_KEY, null);
   storeSet(PENDING_AUTH_KEY, null);
   likeStateCache.clear();
+  likedIdSet.clear();
+  likedSetAt = 0;
+  likedSetComplete = false;
+  likedSetInflight = null;
+  transientCooldownUntil = 0;
 }
 
 export async function account() {
@@ -1524,38 +1538,111 @@ export async function liked({ offset = 0 } = {}) {
   return { tracks, more: raw.length >= limit };
 }
 
+async function ensureLikedSetLoaded(session) {
+  const now = Date.now();
+  if (likedSetAt > 0 && now - likedSetAt < LIKED_SET_TTL_MS) {
+    return true;
+  }
+  if (now < transientCooldownUntil) {
+    return false;
+  }
+  if (likedSetInflight) {
+    return likedSetInflight;
+  }
+  likedSetInflight = (async () => {
+    try {
+      const limit = 200;
+      const doc = await huaweiRequest('POST', '/music-userbehavior-service/v3/service/favorite/simple/all', {
+        body: {
+          targetSnsUserID: session.snsUserID,
+          start: 0,
+          limit,
+          contentTypes: [1]
+        },
+        auth: true,
+        retry: false
+      });
+      const raw = Array.isArray(doc.favoriteInfos) ? doc.favoriteInfos : [];
+      likedIdSet.clear();
+      const ts = Date.now();
+      for (const item of raw) {
+        const id = safeStr(item && (item.contentID || item.contentCode || item.songCode || item.id), 128);
+        if (id) {
+          likedIdSet.add(id);
+          likeStateCache.set(id, { liked: true, at: ts });
+        }
+      }
+      likedSetAt = ts;
+      likedSetComplete = raw.length < limit;
+      trimLru(likeStateCache, 500);
+      return true;
+    } catch (_) {
+      return false;
+    } finally {
+      likedSetInflight = null;
+    }
+  })();
+  return likedSetInflight;
+}
+
 export async function isLiked({ ids = [] } = {}) {
   const session = getStoredSession();
   const out = {};
   if (!session || !Array.isArray(ids) || ids.length === 0) return out;
   const now = Date.now();
-  const toQuery = [];
+  const missing = [];
   for (const rawId of ids) {
     const id = safeStr(rawId, 128);
     if (!id) continue;
     const cached = likeStateCache.get(id);
-    if (cached && now - cached.at < 30000) {
+    if (cached && now - cached.at < LIKED_SET_TTL_MS) {
       out[id] = cached.liked;
+    } else if (likedSetAt > 0 && now - likedSetAt < LIKED_SET_TTL_MS && likedIdSet.has(id)) {
+      out[id] = true;
     } else {
-      toQuery.push(id);
+      missing.push(id);
     }
   }
-  const batchSize = 2;
-  for (let i = 0; i < toQuery.length; i += batchSize) {
-    const slice = toQuery.slice(i, i + batchSize);
-    await Promise.all(slice.map(async (id) => {
+  if (missing.length === 0) return out;
+
+  // Replace per-track /favorite/simple/exist storms with 1 batched snapshot call
+  const loaded = await ensureLikedSetLoaded(session);
+  const ts = Date.now();
+  const stillUnknown = [];
+  for (const id of missing) {
+    if (likedIdSet.has(id)) {
+      out[id] = true;
+    } else if (loaded && likedSetComplete) {
+      out[id] = false;
+      likeStateCache.set(id, { liked: false, at: ts });
+    } else {
+      out[id] = false;
+      if (loaded && !likedSetComplete) {
+        stillUnknown.push(id);
+      }
+    }
+  }
+
+  // Only probe individual IDs if the user has >=200 liked songs; zero retries & bail on first transient/auth error
+  if (stillUnknown.length > 0 && Date.now() >= transientCooldownUntil) {
+    const cap = Math.min(stillUnknown.length, 3);
+    for (let i = 0; i < cap; i++) {
+      const id = stillUnknown[i];
       try {
         const doc = await huaweiRequest('GET', '/music-userbehavior-service/v1/service/favorite/simple/exist', {
           query: { contentType: '1', contentID: id },
-          auth: true
+          auth: true,
+          retry: false
         });
         const exist = doc && (doc.exist === '1' || doc.exist === 1 || doc.exist === true);
         out[id] = Boolean(exist);
         likeStateCache.set(id, { liked: Boolean(exist), at: Date.now() });
-      } catch (_) {
-        out[id] = false;
+      } catch (err) {
+        if (err && (err.transientBusy || err.code === 'signIn')) {
+          break;
+        }
       }
-    }));
+    }
   }
   trimLru(likeStateCache, 500);
   return out;
@@ -1569,6 +1656,8 @@ export async function like({ id, on }) {
     body: { contentType: '1', contentID: songId },
     auth: true
   });
+  if (on) likedIdSet.add(songId);
+  else likedIdSet.delete(songId);
   likeStateCache.set(songId, { liked: Boolean(on), at: Date.now() });
 }
 
@@ -1852,7 +1941,8 @@ export async function played({ id }) {
           }
         ]
       },
-      auth: true
+      auth: true,
+      retry: false
     });
   } catch (_) {}
 }
