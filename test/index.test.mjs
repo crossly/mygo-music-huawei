@@ -547,3 +547,53 @@ test('filters offline tracks from similar recommendations and localizes offline 
     (err) => err && err.code === 'unavailable' && /no longer available on Huawei Music/i.test(err.message)
   );
 });
+
+test('does not wipe session on 403, 990000, vague text, or stream 401; clears only on confirmed core auth failure with redacted logs', async () => {
+  resetMocks();
+  const logged = [];
+  const origLog = globalThis.host.log;
+  globalThis.host.log = (level, msg) => logged.push({ level, msg });
+
+  const seedSession = () => storage.set('hw_session_v1', {
+    token: 'SUPER_SECRET_TOKEN_1234567890_ABCDEFGHIJK',
+    snsUserID: 'UID_SAFE_1',
+    expireTime: '20991231235959',
+    updatedAt: Date.now()
+  });
+
+  try {
+    // 1. HTTP 403 on recent() must NOT clear session
+    seedSession();
+    fetchHandler = async () => new Response(JSON.stringify({
+      result: { resultCode: '403', resultMessage: 'Forbidden by gateway' }
+    }), { status: 403, headers: { 'Content-Type': 'application/json' } });
+    await assert.rejects(() => plugin.recent(), (err) => err && err.code === 'unavailable');
+    assert.ok(storage.get('hw_session_v1'), '403 must not wipe session');
+
+    // 2. Generic code 990000 or vague message with "login"/"expire" must NOT clear session
+    fetchHandler = async () => jsonRes({
+      result: { resultCode: '990000', resultMessage: 'login check busy, cache expire retry' }
+    });
+    await assert.rejects(() => plugin.playlists(), (err) => err && err.code === 'unavailable');
+    assert.ok(storage.get('hw_session_v1'), '990000 must not wipe session');
+
+    // 3. Explicit 401 on non-core stream() throws signIn and logs redacted warning, but keeps session
+    fetchHandler = async () => new Response(JSON.stringify({
+      result: { resultCode: '000401', resultMessage: 'token=SUPER_SECRET_TOKEN_1234567890_ABCDEFGHIJK expired' }
+    }), { status: 401, headers: { 'Content-Type': 'application/json' } });
+    await assert.rejects(() => plugin.stream({ id: 'SONG_1', quality: 'high' }), (err) => err && err.code === 'signIn');
+    assert.ok(storage.get('hw_session_v1'), 'stream 401 must not wipe session');
+
+    // 4. Explicit 401 on core read (recent) logs redacted detail and clears session
+    await assert.rejects(() => plugin.recent(), (err) => err && err.code === 'signIn');
+    assert.equal(storage.get('hw_session_v1'), undefined, 'core 401 must clear session');
+
+    // Ensure no raw token leaked to diagnostic logs
+    assert.ok(logged.length >= 3, 'Expected sanitized diagnostic warnings');
+    for (const entry of logged) {
+      assert.ok(!entry.msg.includes('SUPER_SECRET_TOKEN'), 'Diagnostic log must redact tokens');
+    }
+  } finally {
+    globalThis.host.log = origLog;
+  }
+});

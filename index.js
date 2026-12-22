@@ -17,10 +17,9 @@ const PENDING_AUTH_KEY = 'hw_pending_auth_v1';
 const PLAYLIST_KIND_KEY = 'hw_playlist_kinds_v1';
 
 const AUTH_FAILURE_CODES = new Set([
-  '401', '403', '000401', '000403', '1101', '1102', '1107', '1203',
-  '001001', '001002', '001003', '100001', '100002', '100003',
-  '100005', '100006', '100007', '100101', '100102', '300001',
-  '990000', '990006'
+  '401', '000401',
+  '100001', '100002', '100003',
+  '100101', '100102'
 ]);
 
 const trackMetaCache = new Map();
@@ -313,14 +312,28 @@ function requireSession() {
   return session;
 }
 
-function isAuthError(httpStatus, resultCode, message) {
-  if (httpStatus === 401 || httpStatus === 403) return true;
-  if (resultCode && AUTH_FAILURE_CODES.has(String(resultCode).trim())) return true;
-  const lower = String(message || '').toLowerCase();
-  return /token|session|expire|unauth|login|失效|过期|未登录|鉴权/.test(lower);
+function logWarn(msg) {
+  try {
+    if (typeof host !== 'undefined' && host && typeof host.log === 'function') {
+      host.log('warn', msg);
+    }
+  } catch (_) {}
 }
 
-async function huaweiRequest(method, path, { query, body, auth = false, token } = {}) {
+function scrubLogDetail(raw) {
+  return safeStr(raw, 120)
+    .replace(/(token|bearer|secret|ticket|code|snsuserid|userid|cookie)\s*[:=]\s*[^\s,;]+/gi, '$1=[redacted]')
+    .replace(/[A-Za-z0-9_-]{32,}/g, '[redacted]');
+}
+
+function isAuthError(httpStatus, resultCode, message) {
+  if (httpStatus === 401) return true;
+  if (resultCode && AUTH_FAILURE_CODES.has(String(resultCode).trim())) return true;
+  const lower = String(message || '').toLowerCase();
+  return /(invalid|expired|missing)\s+(token|session)|token\s+(is\s+)?(invalid|expired)|session\s+(is\s+)?(invalid|expired)|not\s+logged\s+in|会话.{0,4}(失效|过期)|token.{0,4}(失效|过期)|请重新登录|未登录/.test(lower);
+}
+
+async function huaweiRequest(method, path, { query, body, auth = false, token, clearSessionOnAuthError = false } = {}) {
   let effectiveToken = token || '';
   if (auth && !effectiveToken) {
     effectiveToken = requireSession().token;
@@ -375,8 +388,20 @@ async function huaweiRequest(method, path, { query, body, auth = false, token } 
 
   if (res.status < 200 || res.status >= 300 || (data && data.error !== undefined) || code !== '000000') {
     if (auth && isAuthError(res.status, code, detail)) {
-      storeSet(SESSION_KEY, null);
+      const safeDetail = scrubLogDetail(detail);
+      logWarn(
+        `auth error on ${method} ${path} status=${res.status} code=${code || 'none'} clear=${clearSessionOnAuthError ? 'yes' : 'no'}${safeDetail ? ` detail="${safeDetail}"` : ''}`
+      );
+      if (clearSessionOnAuthError && !token) {
+        storeSet(SESSION_KEY, null);
+      }
       throw makeError('signIn', tr('Huawei Music session expired, please sign in again'));
+    }
+    if (auth && (res.status === 403 || code === '990000' || code === '990006')) {
+      const safeDetail = scrubLogDetail(detail);
+      logWarn(
+        `non-fatal auth-adjacent error on ${method} ${path} status=${res.status} code=${code || 'none'}${safeDetail ? ` detail="${safeDetail}"` : ''}`
+      );
     }
     const errMsg = detail || `HTTP ${res.status}${code ? ` (${code})` : ''}`;
     throw makeError(res.status >= 500 || res.status === 0 ? 'network' : 'unavailable', errMsg);
@@ -1457,7 +1482,8 @@ export async function liked({ offset = 0 } = {}) {
       limit,
       contentTypes: [1]
     },
-    auth: true
+    auth: true,
+    clearSessionOnAuthError: true
   });
   const raw = Array.isArray(doc.favoriteInfos) ? doc.favoriteInfos : [];
   const tracks = [];
@@ -1537,7 +1563,8 @@ export async function playlists() {
           limit: pageSize,
           contentTypes: [4, 5, 7]
         },
-        auth: true
+        auth: true,
+        clearSessionOnAuthError: true
       });
     } catch (err) {
       if (pageSize > 50 && (!err || err.code !== 'signIn')) {
@@ -1761,7 +1788,8 @@ export async function savePlaylist({ id, on }) {
 export async function recent() {
   const doc = await huaweiRequest('GET', '/music-userbehavior-service/v1/service/recentlyplayed/query', {
     query: { contentType: '1' },
-    auth: true
+    auth: true,
+    clearSessionOnAuthError: true
   });
   const raw = Array.isArray(doc.contentSimpleInfos) ? doc.contentSimpleInfos : [];
   const tracks = [];
