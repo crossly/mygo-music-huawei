@@ -781,3 +781,235 @@ test('isLiked batches into 1 favorite/simple/all call and stops immediately on 9
   assert.equal(stormCalls, 1, 'isLiked must not retry-storm on 990000');
   assert.equal(map3.S_1, false);
 });
+
+test('v0.1.9: caches home/recent/playlists, filters offline tracks, guards AUDIO VIVID mp4, wraps fetch errors, and cleans playlist kinds', async () => {
+  resetMocks();
+  await plugin.signOut();
+  storage.set('hw_session_v1', {
+    token: 'TOK_V19_SECRET_VALUE',
+    snsUserID: 'UID_V19',
+    expireTime: '20991231235959',
+    updatedAt: Date.now()
+  });
+
+  // 1. Offline track filtering across search, album, artist, and public playlist
+  fetchHandler = async (url) => {
+    if (url.includes('/fuzzysearch')) {
+      return jsonRes({
+        result: { resultCode: '000000' },
+        songSimpleInfos: [
+          { contentID: 'ON_1', contentName: 'Online 1', status: '1' },
+          { contentID: 'OFF_0', contentName: 'Offline 0', status: '0' },
+          { contentID: 'OFF_2', contentName: 'Offline 2', status: '2' },
+          { contentID: 'OMIT_1', contentName: 'Omitted Status' }
+        ]
+      });
+    }
+    if (url.includes('/album/detail/byalbumcode')) {
+      return jsonRes({
+        result: { resultCode: '000000' },
+        albumInfoEx: {
+          albumInfo: { albumID: 'AL_1', albumName: 'Album 1' },
+          songSimpleInfos: [
+            { contentID: 'AL_ON', contentName: 'Album Online', status: '1' },
+            { contentID: 'AL_OFF', contentName: 'Album Offline', status: '0' }
+          ]
+        }
+      });
+    }
+    if (url.includes('/artist/detail/byartistcode')) {
+      return jsonRes({
+        result: { resultCode: '000000' },
+        artistInfoEx: {
+          artistInfo: { artistID: 'AR_1', artistName: 'Artist 1' },
+          songSimpleInfos: [
+            { contentID: 'AR_ON', contentName: 'Artist Online', status: '1' },
+            { contentID: 'AR_OFF', contentName: 'Artist Offline', status: '2' }
+          ],
+          albumSimpleInfos: []
+        }
+      });
+    }
+    if (url.includes('/song/simple/byartistcode')) {
+      return jsonRes({
+        result: { resultCode: '000000' },
+        songSimpleInfos: [
+          { contentID: 'AR_EXTRA_OFF', contentName: 'Extra Off', status: '0' },
+          { contentID: 'AR_EXTRA_ON', contentName: 'Extra On', status: '1' }
+        ]
+      });
+    }
+    if (url.includes('/musiclist/detail/bymusiclistid')) {
+      return jsonRes({
+        result: { resultCode: '000000' },
+        musicListInfoEx: {
+          musicListDetail: { musicListID: 'u.pub1', musicListName: 'Public List' },
+          songSimpleInfos: [
+            { contentID: 'PL_ON', contentName: 'PL Online', status: '1' },
+            { contentID: 'PL_OFF', contentName: 'PL Offline', status: '0' }
+          ]
+        }
+      });
+    }
+    throw new Error('Unexpected URL: ' + url);
+  };
+  const sRes = await plugin.search({ query: 'test', kind: 'tracks' });
+  assert.deepEqual(sRes.tracks.map((t) => t.id), ['ON_1', 'OMIT_1']);
+  const alRes = await plugin.album({ id: 'AL_1' });
+  assert.deepEqual(alRes.tracks.map((t) => t.id), ['AL_ON']);
+  const arRes = await plugin.artist({ id: 'AR_1' });
+  assert.deepEqual(arRes.tracks.map((t) => t.id), ['AR_ON', 'AR_EXTRA_ON']);
+  const plPubRes = await plugin.playlist({ id: 'u.pub1' });
+  assert.deepEqual(plPubRes.tracks.map((t) => t.id), ['PL_ON']);
+
+  // 2. AUDIO VIVID badge requires mp4 container
+  settings.set('quality', 'spatial');
+  fetchHandler = async () => jsonRes({
+    result: { resultCode: '000000' },
+    fileURL: 'https://music-common-drcn.dbankcdn.cn/track/fallback.mp3',
+    playQuality: '13',
+    type: '1'
+  });
+  const mp3Misreported = await plugin.stream({ id: 'S_MP3', quality: 'lossless' });
+  assert.equal(mp3Misreported.type, 'mp3');
+  assert.notEqual(mp3Misreported.quality, 'spatial');
+  assert.equal(mp3Misreported.label, undefined);
+
+  // 3. Raw fetch() rejection wrapped as code='network' with redacted secrets
+  fetchHandler = async () => {
+    throw new Error('socket hang up token=TOK_V19_SECRET_VALUE');
+  };
+  await assert.rejects(
+    () => plugin.search({ query: 'fail', kind: 'tracks' }),
+    (err) => err && err.code === 'network' && !err.message.includes('TOK_V19_SECRET_VALUE')
+  );
+
+  // 4. fetchOwnedPlaylist rethrows transientBusy without falling through to v1
+  storage.set('hw_playlist_kinds_v1', { PL_OWN_1: 'owned' });
+  let ownedV1Calls = 0;
+  let ownedV4Calls = 0;
+  fetchHandler = async (url) => {
+    if (url.includes('/v4/service/playlist/detail/all')) {
+      ownedV4Calls++;
+      return jsonRes({ result: { resultCode: '990000', resultMessage: 'System error!' } });
+    }
+    if (url.includes('/v1/service/playlist/detail/all')) {
+      ownedV1Calls++;
+      return jsonRes({ result: { resultCode: '000000' }, playListInfoEx: { playListInfo: { playListID: 'PL_OWN_1', playListName: 'Mine' }, songSimpleInfos: [] } });
+    }
+    throw new Error('Unexpected URL: ' + url);
+  };
+  await assert.rejects(
+    () => plugin.playlist({ id: 'PL_OWN_1' }),
+    (err) => err && err.transientBusy === true && err.code === 'network'
+  );
+  assert.equal(ownedV4Calls, 3);
+  assert.equal(ownedV1Calls, 0, 'Must not fall through to v1 after v4 transientBusy');
+
+  // 5. recent/playlists/similar cache dedupe + seedArtist empty fallback + deletePlaylist cleans kind map
+  let recentCalls = 0;
+  let playlistListCalls = 0;
+  let detailCalls = 0;
+  let genreFallbackHit = false;
+  fetchHandler = async (url, init) => {
+    if (url.includes('/recentlyplayed/query')) {
+      recentCalls++;
+      return jsonRes({
+        result: { resultCode: '000000' },
+        contentSimpleInfos: [{ contentID: 'SEED_1', contentName: 'Seed', artistName: 'RareArtist', status: '1' }]
+      });
+    }
+    if (url.includes('/favorite/simple/all')) {
+      playlistListCalls++;
+      return jsonRes({
+        result: { resultCode: '000000' },
+        favoriteInfos: [{ playListID: 'PL_OWN_1', playListName: 'My List', contentType: 5 }]
+      });
+    }
+    if (url.includes('/song/detail/bysongcode')) {
+      detailCalls++;
+      if (url.includes('songCode=SEED_1')) {
+        return jsonRes({
+          result: { resultCode: '000000' },
+          songInfo: {
+            contentID: 'SEED_1',
+            contentName: 'Seed',
+            contentExInfo: JSON.stringify({ associations: { similarTracks: 'SIM_1' } })
+          }
+        });
+      }
+      return jsonRes({
+        result: { resultCode: '000000' },
+        songInfo: { contentID: 'SIM_1', contentName: 'Similar Track', status: '1' }
+      });
+    }
+    if (url.includes('/fuzzysearch')) {
+      const body = JSON.parse(init.body || '{}');
+      if (body.queryWord === 'RareArtist' && body.contentType === '1') {
+        return jsonRes({ result: { resultCode: '000000' }, songSimpleInfos: [] });
+      }
+      if (body.queryWord === '华语热歌' && body.contentType === '4') {
+        genreFallbackHit = true;
+        return jsonRes({
+          result: { resultCode: '000000' },
+          musicListSimpleInfos: [{ musicListID: 'u.hot1', musicListName: 'Hot List' }]
+        });
+      }
+      return jsonRes({ result: { resultCode: '000000' }, musicListSimpleInfos: [], albumSimpleInfos: [] });
+    }
+    if (url.includes('/musiclist/detail/bymusiclistid')) {
+      return jsonRes({
+        result: { resultCode: '000000' },
+        musicListInfoEx: {
+          musicListDetail: { musicListID: 'u.hot1', musicListName: 'Hot List' },
+          songSimpleInfos: [{ contentID: 'HOT_1', contentName: 'Hot Track', status: '1' }]
+        }
+      });
+    }
+    if (url.includes('/playlist/delete')) {
+      return jsonRes({ result: { resultCode: '000000' } });
+    }
+    throw new Error('Unexpected URL: ' + url);
+  };
+
+  await Promise.all([plugin.home(), plugin.recent(), plugin.playlists()]);
+  assert.equal(recentCalls, 1, 'home() + recent() must share inflight/cache');
+  assert.equal(playlistListCalls, 1, 'home() + playlists() must share inflight/cache');
+  assert.equal(detailCalls, 2, 'Should fetch seed + similar track once');
+  assert.equal(genreFallbackHit, true, 'Empty seedArtist track search must fall back to genre tracks');
+
+  // Calling home() again reuses similarTracksCache, recentCache, and playlistsCache
+  await plugin.home();
+  assert.equal(recentCalls, 1);
+  assert.equal(playlistListCalls, 1);
+  assert.equal(detailCalls, 2);
+
+  // deletePlaylist removes kind entry and invalidates playlistsCache
+  await plugin.deletePlaylist({ id: 'PL_OWN_1' });
+  assert.equal((storage.get('hw_playlist_kinds_v1') || {}).PL_OWN_1, undefined);
+  await plugin.playlists();
+  assert.equal(playlistListCalls, 2, 'playlistsCache must invalidate after deletePlaylist');
+
+  // 6. liked({ offset: 0 }) populates likedIdSet so isLiked() needs 0 network calls
+  await plugin.signOut();
+  storage.set('hw_session_v1', {
+    token: 'TOK_V19_SECRET_VALUE',
+    snsUserID: 'UID_V19',
+    expireTime: '20991231235959',
+    updatedAt: Date.now()
+  });
+  let favCalls = 0;
+  fetchHandler = async () => {
+    favCalls++;
+    return jsonRes({
+      result: { resultCode: '000000' },
+      favoriteInfos: [{ contentID: 'L_1', contentName: 'Liked 1' }]
+    });
+  };
+  await plugin.liked({ offset: 0 });
+  assert.equal(favCalls, 1);
+  const warmLiked = await plugin.isLiked({ ids: ['L_1', 'L_2'] });
+  assert.equal(favCalls, 1, 'isLiked must reuse liked({ offset: 0 }) snapshot');
+  assert.equal(warmLiked.L_1, true);
+  assert.equal(warmLiked.L_2, false);
+});

@@ -30,11 +30,51 @@ let likedSetAt = 0;
 let likedSetComplete = false;
 let likedSetInflight = null;
 let transientCooldownUntil = 0;
+let cachedSessionOwnerKey = '';
 const LIKED_SET_TTL_MS = 2 * 60 * 1000;
+const SHORT_LIST_CACHE_TTL_MS = 20 * 1000;
+const SIMILAR_CACHE_TTL_MS = 10 * 60 * 1000;
 const TRANSIENT_COOLDOWN_MS = 15 * 1000;
+let recentCache = null;
+let recentCacheAt = 0;
+let recentInflight = null;
+let playlistsCache = null;
+let playlistsCacheAt = 0;
+let playlistsInflight = null;
+const similarTracksCache = new Map();
 const stationCursorMap = new Map();
 const stationSeenMap = new Map();
 let rngCounter = 0;
+
+function clearSessionCaches() {
+  cachedSessionOwnerKey = '';
+  likeStateCache.clear();
+  likedIdSet.clear();
+  likedSetAt = 0;
+  likedSetComplete = false;
+  likedSetInflight = null;
+  recentCache = null;
+  recentCacheAt = 0;
+  recentInflight = null;
+  playlistsCache = null;
+  playlistsCacheAt = 0;
+  playlistsInflight = null;
+  similarTracksCache.clear();
+  transientCooldownUntil = 0;
+}
+
+function ensureCacheOwner(session) {
+  const key = session ? `${session.snsUserID || ''}:${session.token || ''}` : '';
+  if (key !== cachedSessionOwnerKey) {
+    clearSessionCaches();
+    cachedSessionOwnerKey = key;
+  }
+}
+
+function invalidatePlaylistsCache() {
+  playlistsCache = null;
+  playlistsCacheAt = 0;
+}
 
 function tr(key) {
   try {
@@ -385,8 +425,15 @@ async function huaweiRequest(method, path, { query, body, auth = false, token, c
       init.body = typeof body === 'string' ? body : JSON.stringify(body);
     }
 
-    const res = await fetch(url, init);
-    const rawText = await res.text();
+    let res;
+    let rawText = '';
+    try {
+      res = await fetch(url, init);
+      rawText = await res.text();
+    } catch (fetchErr) {
+      const safeMsg = scrubLogDetail(fetchErr && fetchErr.message ? fetchErr.message : String(fetchErr));
+      throw makeError('network', safeMsg || 'Network request failed');
+    }
     let data = null;
     if (rawText && rawText.trim().length > 0) {
       try {
@@ -423,6 +470,7 @@ async function huaweiRequest(method, path, { query, body, auth = false, token, c
       );
       if (clearSessionOnAuthError && !token) {
         storeSet(SESSION_KEY, null);
+        clearSessionCaches();
       }
       throw makeError('signIn', tr('Huawei Music session expired, please sign in again'));
     }
@@ -544,7 +592,8 @@ async function fetchVipSummary(token) {
     const doc = await huaweiRequest('GET', '/music-order-service/v4/service/subscription/detail', {
       query: { domainTypes: ['1', '6'] },
       auth: true,
-      token
+      token,
+      retry: false
     });
     const list = Array.isArray(doc.domainSubInfos) ? doc.domainSubInfos : [];
     const now = Date.now();
@@ -690,10 +739,6 @@ function getManualAuthStatus(rawText) {
   const clean = safeStr(rawText, 8192);
   if (!clean) return { empty: true, hash: '' };
   return { empty: false, hash: hashCredential(clean), clean };
-}
-
-function sleepMs(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 async function applyManualCredential(rawText) {
@@ -1192,6 +1237,14 @@ function rememberPlaylistKind(id, kind) {
   storeSet(PLAYLIST_KIND_KEY, map);
 }
 
+function forgetPlaylistKind(id) {
+  if (!id) return;
+  const map = readPlaylistKindMap();
+  if (map[id] === undefined) return;
+  delete map[id];
+  storeSet(PLAYLIST_KIND_KEY, map);
+}
+
 function parseHasNextPage(val, rawCount, limit) {
   if (val === true || val === 1 || val === 'true' || val === '1') return rawCount > 0;
   if (val === false || val === 0 || val === 'false' || val === '0') return false;
@@ -1214,7 +1267,7 @@ async function waitForDesktopCallback(startSessionUpdatedAt, initialManualHash, 
   let lastErrorMsg = '';
 
   while (Date.now() < deadline && activeSignInWaitSeq === mySeq) {
-    await sleepMs(800);
+    await delayMs(800);
     if (activeSignInWaitSeq !== mySeq) break;
 
     const currentSession = getStoredSession();
@@ -1341,12 +1394,7 @@ export async function signOut() {
   activeSignInWaitSeq++;
   storeSet(SESSION_KEY, null);
   storeSet(PENDING_AUTH_KEY, null);
-  likeStateCache.clear();
-  likedIdSet.clear();
-  likedSetAt = 0;
-  likedSetComplete = false;
-  likedSetInflight = null;
-  transientCooldownUntil = 0;
+  clearSessionCaches();
 }
 
 export async function account() {
@@ -1395,7 +1443,7 @@ export async function search({ query, kind = 'tracks', offset = 0 }) {
 
   if (contentType === '1') {
     const raw = Array.isArray(doc.songSimpleInfos) ? doc.songSimpleInfos : [];
-    const tracks = raw.map(normalizeTrack).filter(Boolean);
+    const tracks = raw.filter(isTrackOnline).map(normalizeTrack).filter(Boolean);
     return { ...empty, tracks, more: parseHasNextPage(doc.hasNextPage, raw.length, limit) };
   }
   if (contentType === '2') {
@@ -1445,6 +1493,7 @@ export async function album({ id }) {
     const rawSongs = Array.isArray(ex.songSimpleInfos) ? ex.songSimpleInfos : [];
     let added = 0;
     for (const item of rawSongs) {
+      if (!isTrackOnline(item)) continue;
       const t = normalizeTrack(item);
       if (!t || seen.has(t.id)) continue;
       if (!t.album.imageUrl && albumObj.imageUrl) t.album.imageUrl = albumObj.imageUrl;
@@ -1481,6 +1530,7 @@ export async function artist({ id }) {
   const seenTracks = new Set();
   const rawSongs = Array.isArray(ex.songSimpleInfos) ? ex.songSimpleInfos : [];
   for (const item of rawSongs) {
+    if (!isTrackOnline(item)) continue;
     const t = normalizeTrack(item);
     if (!t || seenTracks.has(t.id)) continue;
     seenTracks.add(t.id);
@@ -1494,6 +1544,7 @@ export async function artist({ id }) {
       });
       const moreSongs = Array.isArray(extraDoc.songSimpleInfos) ? extraDoc.songSimpleInfos : [];
       for (const item of moreSongs) {
+        if (!isTrackOnline(item)) continue;
         const t = normalizeTrack(item);
         if (!t || seenTracks.has(t.id)) continue;
         seenTracks.add(t.id);
@@ -1512,6 +1563,7 @@ export async function artist({ id }) {
 
 export async function liked({ offset = 0 } = {}) {
   const session = requireSession();
+  ensureCacheOwner(session);
   const start = Math.max(0, Math.floor(Number(offset) || 0));
   const limit = 50;
   const doc = await huaweiRequest('POST', '/music-userbehavior-service/v3/service/favorite/simple/all', {
@@ -1527,12 +1579,26 @@ export async function liked({ offset = 0 } = {}) {
   const raw = Array.isArray(doc.favoriteInfos) ? doc.favoriteInfos : [];
   const tracks = [];
   const seen = new Set();
+  const ts = Date.now();
+  if (start === 0) {
+    likedIdSet.clear();
+  }
   for (const item of raw) {
+    const rawId = safeStr(item && (item.contentID || item.contentCode || item.songCode || item.id), 128);
+    if (rawId && start === 0) {
+      likedIdSet.add(rawId);
+      likeStateCache.set(rawId, { liked: true, at: ts });
+    }
     const t = normalizeTrack(item);
     if (!t || seen.has(t.id)) continue;
     seen.add(t.id);
     tracks.push(t);
-    likeStateCache.set(t.id, { liked: true, at: Date.now() });
+    likedIdSet.add(t.id);
+    likeStateCache.set(t.id, { liked: true, at: ts });
+  }
+  if (start === 0) {
+    likedSetAt = ts;
+    likedSetComplete = raw.length < limit;
   }
   trimLru(likeStateCache, 500);
   return { tracks, more: raw.length >= limit };
@@ -1589,6 +1655,7 @@ export async function isLiked({ ids = [] } = {}) {
   const session = getStoredSession();
   const out = {};
   if (!session || !Array.isArray(ids) || ids.length === 0) return out;
+  ensureCacheOwner(session);
   const now = Date.now();
   const missing = [];
   for (const rawId of ids) {
@@ -1663,46 +1730,66 @@ export async function like({ id, on }) {
 
 export async function playlists() {
   const session = requireSession();
-  const results = [];
-  const seen = new Set();
-  let pageSize = 200;
-
-  for (let start = 0; start < 5000;) {
-    let doc;
-    try {
-      doc = await huaweiRequest('POST', '/music-userbehavior-service/v3/service/favorite/simple/all', {
-        body: {
-          targetSnsUserID: session.snsUserID,
-          start,
-          limit: pageSize,
-          contentTypes: [4, 5, 7]
-        },
-        auth: true,
-        clearSessionOnAuthError: true
-      });
-    } catch (err) {
-      if (pageSize > 50 && (!err || (err.code !== 'signIn' && !err.transientBusy))) {
-        pageSize = 50;
-        continue;
-      }
-      throw err;
-    }
-    const items = Array.isArray(doc.favoriteInfos) ? doc.favoriteInfos : [];
-    let added = 0;
-    for (const raw of items) {
-      const pl = normalizePlaylistItem(raw, false);
-      if (!pl) continue;
-      const key = `${pl.mine ? '5' : '4'}:${pl.id}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      rememberPlaylistKind(pl.id, pl.mine ? 'owned' : 'saved');
-      results.push(pl);
-      added++;
-    }
-    if (items.length < pageSize || added === 0) break;
-    start += items.length;
+  ensureCacheOwner(session);
+  const now = Date.now();
+  if (playlistsCache && now - playlistsCacheAt < SHORT_LIST_CACHE_TTL_MS) {
+    return playlistsCache.slice();
   }
-  return results;
+  if (playlistsInflight) {
+    return playlistsInflight.then((list) => list.slice());
+  }
+
+  playlistsInflight = (async () => {
+    const results = [];
+    const seen = new Set();
+    let pageSize = 200;
+
+    for (let start = 0; start < 5000;) {
+      let doc;
+      try {
+        doc = await huaweiRequest('POST', '/music-userbehavior-service/v3/service/favorite/simple/all', {
+          body: {
+            targetSnsUserID: session.snsUserID,
+            start,
+            limit: pageSize,
+            contentTypes: [4, 5, 7]
+          },
+          auth: true,
+          clearSessionOnAuthError: true
+        });
+      } catch (err) {
+        if (pageSize > 50 && (!err || (err.code !== 'signIn' && !err.transientBusy))) {
+          pageSize = 50;
+          continue;
+        }
+        throw err;
+      }
+      const items = Array.isArray(doc.favoriteInfos) ? doc.favoriteInfos : [];
+      let added = 0;
+      for (const raw of items) {
+        const pl = normalizePlaylistItem(raw, false);
+        if (!pl) continue;
+        const key = `${pl.mine ? '5' : '4'}:${pl.id}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        rememberPlaylistKind(pl.id, pl.mine ? 'owned' : 'saved');
+        results.push(pl);
+        added++;
+      }
+      if (items.length < pageSize || added === 0) break;
+      start += items.length;
+    }
+    playlistsCache = results;
+    playlistsCacheAt = Date.now();
+    return results;
+  })();
+
+  try {
+    const list = await playlistsInflight;
+    return list.slice();
+  } finally {
+    playlistsInflight = null;
+  }
 }
 
 async function fetchOwnedPlaylist(playListID) {
@@ -1730,7 +1817,9 @@ async function fetchOwnedPlaylist(playListID) {
         auth: true
       });
       parsed = extractOwned(doc4);
-    } catch (_) {}
+    } catch (err) {
+      if (err && (err.code === 'signIn' || err.transientBusy)) throw err;
+    }
     if (!parsed || (parsed.rawList.length > 0 && parsed.songs.length === 0)) {
       const doc1 = await huaweiRequest('GET', '/music-userbehavior-service/v1/service/playlist/detail/all', {
         query: { playListID, start: String(start), limit: String(pageSize) },
@@ -1791,6 +1880,7 @@ async function fetchPublicPlaylist(musicListID) {
     const rawList = Array.isArray(ex.songSimpleInfos) ? ex.songSimpleInfos : [];
     let added = 0;
     for (const item of rawList) {
+      if (!isTrackOnline(item)) continue;
       const t = normalizeTrack(item);
       if (!t || seen.has(t.id)) continue;
       seen.add(t.id);
@@ -1851,6 +1941,7 @@ export async function createPlaylist({ name }) {
   const id = safeStr(doc.playListID || doc.playlistId || doc.playlistID, 128);
   if (!id) throw makeError('unavailable', 'Huawei Music did not return a playlist ID');
   rememberPlaylistKind(id, 'owned');
+  invalidatePlaylistsCache();
   return { id, name: title, mine: true, saved: false, trackCount: 0, tracks: [] };
 }
 
@@ -1861,6 +1952,8 @@ export async function deletePlaylist({ id }) {
     body: { playListID: pid },
     auth: true
   });
+  forgetPlaylistKind(pid);
+  invalidatePlaylistsCache();
 }
 
 export async function addToPlaylist({ id, trackIds = [] }) {
@@ -1871,6 +1964,7 @@ export async function addToPlaylist({ id, trackIds = [] }) {
     body: { playListID: pid, songCodes: codes },
     auth: true
   });
+  invalidatePlaylistsCache();
 }
 
 export async function removeFromPlaylist({ id, trackIds = [] }) {
@@ -1881,6 +1975,7 @@ export async function removeFromPlaylist({ id, trackIds = [] }) {
     body: { playListID: pid, songCodes: codes },
     auth: true
   });
+  invalidatePlaylistsCache();
 }
 
 export async function savePlaylist({ id, on }) {
@@ -1895,26 +1990,48 @@ export async function savePlaylist({ id, on }) {
     body: { contentType: '4', contentID: pid },
     auth: true
   });
+  invalidatePlaylistsCache();
 }
 
 // ---------- Exported History API ----------
 
 export async function recent() {
-  const doc = await huaweiRequest('GET', '/music-userbehavior-service/v1/service/recentlyplayed/query', {
-    query: { contentType: '1' },
-    auth: true,
-    clearSessionOnAuthError: true
-  });
-  const raw = Array.isArray(doc.contentSimpleInfos) ? doc.contentSimpleInfos : [];
-  const tracks = [];
-  const seen = new Set();
-  for (const item of raw) {
-    const t = normalizeTrack(item);
-    if (!t || seen.has(t.id)) continue;
-    seen.add(t.id);
-    tracks.push(t);
+  const session = requireSession();
+  ensureCacheOwner(session);
+  const now = Date.now();
+  if (recentCache && now - recentCacheAt < SHORT_LIST_CACHE_TTL_MS) {
+    return recentCache.slice();
   }
-  return tracks;
+  if (recentInflight) {
+    return recentInflight.then((list) => list.slice());
+  }
+
+  recentInflight = (async () => {
+    const doc = await huaweiRequest('GET', '/music-userbehavior-service/v1/service/recentlyplayed/query', {
+      query: { contentType: '1' },
+      auth: true,
+      clearSessionOnAuthError: true
+    });
+    const raw = Array.isArray(doc.contentSimpleInfos) ? doc.contentSimpleInfos : [];
+    const tracks = [];
+    const seen = new Set();
+    for (const item of raw) {
+      const t = normalizeTrack(item);
+      if (!t || seen.has(t.id)) continue;
+      seen.add(t.id);
+      tracks.push(t);
+    }
+    recentCache = tracks;
+    recentCacheAt = Date.now();
+    return tracks;
+  })();
+
+  try {
+    const list = await recentInflight;
+    return list.slice();
+  } finally {
+    recentInflight = null;
+  }
 }
 
 export async function played({ id }) {
@@ -1982,7 +2099,7 @@ function detectStreamMeta(doc, fileUrl, requestedCode) {
   let bitRate = 128;
   let codecName = type;
   let label = '';
-  if (reportedCode === '13' || reportedCode === '16') {
+  if ((reportedCode === '13' || reportedCode === '16') && type === 'mp4') {
     quality = 'spatial';
     bitRate = 900;
     codecName = 'av3a';
@@ -2144,6 +2261,10 @@ const GENRE_CATALOG = [
 async function resolveSimilarFromTrack(trackId, limit = 12) {
   const songId = safeStr(trackId, 128);
   if (!songId) return [];
+  const cached = similarTracksCache.get(songId);
+  if (cached && Date.now() - cached.at < SIMILAR_CACHE_TTL_MS) {
+    return cached.tracks.slice(0, limit);
+  }
   try {
     const doc = await huaweiRequest('GET', '/music-metacontent-service/v1/service/song/detail/bysongcode', {
       query: { songCode: songId }
@@ -2155,13 +2276,18 @@ async function resolveSimilarFromTrack(trackId, limit = 12) {
       .split(',')
       .map((s) => s.trim())
       .filter((s) => s.length > 0 && s !== songId);
-    if (rawIds.length === 0) return [];
+    if (rawIds.length === 0) {
+      similarTracksCache.set(songId, { tracks: [], at: Date.now() });
+      trimLru(similarTracksCache, 30);
+      return [];
+    }
 
     const out = [];
     const seen = new Set([songId]);
-    const scanMax = Math.min(rawIds.length, Math.max(limit * 3, 30));
+    const scanMax = Math.min(rawIds.length, Math.max(limit * 2, 18));
     const picked = rawIds.slice(0, scanMax);
     const batch = 6;
+    let abortedByTransient = false;
     for (let i = 0; i < picked.length && out.length < limit; i += batch) {
       const slice = picked.slice(i, i + batch);
       const fetched = await Promise.all(slice.map(async (code) => {
@@ -2172,7 +2298,8 @@ async function resolveSimilarFromTrack(trackId, limit = 12) {
           const sInfo = d && d.songInfo && typeof d.songInfo === 'object' ? d.songInfo : null;
           if (!sInfo || !isTrackOnline(sInfo)) return null;
           return normalizeTrack(sInfo);
-        } catch (_) {
+        } catch (err) {
+          if (err && err.transientBusy) abortedByTransient = true;
           return null;
         }
       }));
@@ -2183,6 +2310,11 @@ async function resolveSimilarFromTrack(trackId, limit = 12) {
           if (out.length >= limit) break;
         }
       }
+      if (abortedByTransient) break;
+    }
+    if (!abortedByTransient) {
+      similarTracksCache.set(songId, { tracks: out.slice(), at: Date.now() });
+      trimLru(similarTracksCache, 30);
     }
     return out;
   } catch (_) {
@@ -2244,7 +2376,9 @@ export async function home() {
   const [featuredPl, popularTracks, featuredAlbums] = await Promise.all([
     search({ query: '精选歌单', kind: 'playlists', offset: 0 }).catch(() => ({ playlists: [] })),
     seedArtist
-      ? search({ query: seedArtist, kind: 'tracks', offset: 0 }).then((r) => r.tracks || []).catch(() => fetchGenreTracks('华语热歌', 0, 12))
+      ? search({ query: seedArtist, kind: 'tracks', offset: 0 })
+        .then((r) => (r.tracks && r.tracks.length > 0) ? r.tracks : fetchGenreTracks('华语热歌', 0, 12))
+        .catch(() => fetchGenreTracks('华语热歌', 0, 12))
       : fetchGenreTracks('华语热歌', 0, 12),
     search({ query: seedQuery, kind: 'albums', offset: 0 }).catch(() => ({ albums: [] }))
   ]);
