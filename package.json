@@ -1,6 +1,6 @@
 {
   "name": "mygo-music-huawei",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Huawei Music plugin for MyGo Music & Molly Music",
   "type": "module",
   "main": "index.js",

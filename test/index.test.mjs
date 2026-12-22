@@ -623,7 +623,9 @@ test('supports hires (q=5) and spatial Audio Vivid (q=13) with safe fallback and
   const sp = await plugin.stream({ id: '45223730', quality: 'lossless' });
   assert.deepEqual(spatialCalls, ['13']);
   assert.equal(sp.type, 'mp4');
-  assert.equal(sp.quality, 'lossless');
+  assert.equal(sp.quality, 'spatial');
+  assert.equal(sp.codec, 'av3a');
+  assert.equal(sp.label, 'AUDIO VIVID');
   assert.equal(sp.bitRate, 900);
 
   // 2. spatial falls back from unavailable q=13 to q=5 (24bit Hi-Res FLAC)
@@ -647,7 +649,8 @@ test('supports hires (q=5) and spatial Audio Vivid (q=13) with safe fallback and
   const hr = await plugin.stream({ id: '45223730', quality: 'lossless' });
   assert.deepEqual(fallbackCalls, ['13', '5']);
   assert.equal(hr.type, 'flac');
-  assert.equal(hr.quality, 'lossless');
+  assert.equal(hr.quality, 'hires');
+  assert.equal(hr.label, 'HI-RES');
   assert.equal(hr.bitRate, 1500);
 
   // 3. hires rejects silent preview downgrade (type=2) and falls back to q=3 SQ FLAC

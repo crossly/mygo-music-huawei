@@ -1865,20 +1865,27 @@ function detectStreamMeta(doc, fileUrl, requestedCode) {
 
   let quality = 'standard';
   let bitRate = 128;
+  let codecName = type;
+  let label = '';
   if (reportedCode === '13' || reportedCode === '16') {
-    quality = 'lossless';
+    quality = 'spatial';
     bitRate = 900;
+    codecName = 'av3a';
+    label = 'AUDIO VIVID';
   } else if (reportedCode === '5' || reportedCode === '6' || reportedCode === '7') {
-    quality = 'lossless';
+    quality = 'hires';
     bitRate = 1500;
+    codecName = 'flac';
+    label = 'HI-RES';
   } else if (type === 'flac' || reportedCode === '3') {
     quality = 'lossless';
     bitRate = 960;
+    codecName = 'flac';
   } else if (reportedCode === '2') {
     quality = 'high';
     bitRate = 320;
   }
-  return { type, quality, bitRate };
+  return { type, quality, bitRate, codec: codecName, ...(label ? { label } : {}) };
 }
 
 function collectSafePlaybackUrls(doc) {
@@ -1940,7 +1947,9 @@ export async function stream({ id, quality = 'high' }) {
         url: primaryUrl,
         type: meta.type,
         quality: meta.quality,
-        bitRate: meta.bitRate
+        bitRate: meta.bitRate,
+        ...(meta.codec ? { codec: meta.codec } : {}),
+        ...(meta.label ? { label: meta.label } : {})
       };
     } catch (err) {
       if (err && err.code === 'signIn') throw err;
