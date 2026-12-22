@@ -333,6 +333,12 @@ function isAuthError(httpStatus, resultCode, message) {
   return /(invalid|expired|missing)\s+(token|session)|token\s+(is\s+)?(invalid|expired)|session\s+(is\s+)?(invalid|expired)|not\s+logged\s+in|会话.{0,4}(失效|过期)|token.{0,4}(失效|过期)|请重新登录|未登录/.test(lower);
 }
 
+function delayMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+const TRANSIENT_RETRY_DELAYS_MS = [400, 1000];
+
 async function huaweiRequest(method, path, { query, body, auth = false, token, clearSessionOnAuthError = false } = {}) {
   let effectiveToken = token || '';
   if (auth && !effectiveToken) {
@@ -359,34 +365,49 @@ async function huaweiRequest(method, path, { query, body, auth = false, token, c
     }
   }
 
-  const headers = {
-    'Authorization': buildDigestHeader(effectiveToken),
-    'User-Agent': CLIENT_USER_AGENT,
-    'Accept': 'application/json'
-  };
-  const init = { method, headers };
-  if (body !== undefined && body !== null) {
-    headers['Content-Type'] = 'application/json';
-    init.body = typeof body === 'string' ? body : JSON.stringify(body);
-  }
+  const maxAttempts = 1 + TRANSIENT_RETRY_DELAYS_MS.length;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const headers = {
+      'Authorization': buildDigestHeader(effectiveToken),
+      'User-Agent': CLIENT_USER_AGENT,
+      'Accept': 'application/json'
+    };
+    const init = { method, headers };
+    if (body !== undefined && body !== null) {
+      headers['Content-Type'] = 'application/json';
+      init.body = typeof body === 'string' ? body : JSON.stringify(body);
+    }
 
-  const res = await fetch(url, init);
-  const rawText = await res.text();
-  let data = null;
-  if (rawText && rawText.trim().length > 0) {
-    try {
-      const parsed = JSON.parse(rawText);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) data = parsed;
-    } catch (_) {}
-  }
+    const res = await fetch(url, init);
+    const rawText = await res.text();
+    let data = null;
+    if (rawText && rawText.trim().length > 0) {
+      try {
+        const parsed = JSON.parse(rawText);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) data = parsed;
+      } catch (_) {}
+    }
 
-  const resObj = data && data.result && typeof data.result === 'object' ? data.result : null;
-  const code = resObj && resObj.resultCode !== undefined ? String(resObj.resultCode) : '';
-  const detail = resObj
-    ? safeStr(resObj.resultMessage || resObj.resultDesc || resObj.resultMsg || resObj.message, 200)
-    : '';
+    const resObj = data && data.result && typeof data.result === 'object' ? data.result : null;
+    const code = resObj && resObj.resultCode !== undefined ? String(resObj.resultCode) : '';
+    const detail = resObj
+      ? safeStr(resObj.resultMessage || resObj.resultDesc || resObj.resultMsg || resObj.message, 200)
+      : '';
 
-  if (res.status < 200 || res.status >= 300 || (data && data.error !== undefined) || code !== '000000') {
+    const ok = res.status >= 200 && res.status < 300 && !(data && data.error !== undefined) && code === '000000';
+    if (ok) {
+      return data;
+    }
+
+    const isTransient = code === '990000' || res.status === 502 || res.status === 503 || res.status === 504;
+    if (isTransient && attempt < TRANSIENT_RETRY_DELAYS_MS.length) {
+      logWarn(
+        `transient error on ${method} ${path} status=${res.status} code=${code || 'none'} retry=${attempt + 1}/${TRANSIENT_RETRY_DELAYS_MS.length}`
+      );
+      await delayMs(TRANSIENT_RETRY_DELAYS_MS[attempt]);
+      continue;
+    }
+
     if (auth && isAuthError(res.status, code, detail)) {
       const safeDetail = scrubLogDetail(detail);
       logWarn(
@@ -403,10 +424,14 @@ async function huaweiRequest(method, path, { query, body, auth = false, token, c
         `non-fatal auth-adjacent error on ${method} ${path} status=${res.status} code=${code || 'none'}${safeDetail ? ` detail="${safeDetail}"` : ''}`
       );
     }
+    if (isTransient) {
+      const busyErr = makeError('network', tr('Huawei Music service is temporarily busy, please try again shortly'));
+      busyErr.transientBusy = true;
+      throw busyErr;
+    }
     const errMsg = detail || `HTTP ${res.status}${code ? ` (${code})` : ''}`;
     throw makeError(res.status >= 500 || res.status === 0 ? 'network' : 'unavailable', errMsg);
   }
-  return data;
 }
 
 function decodeJwtPayload(jwt) {
@@ -1515,7 +1540,7 @@ export async function isLiked({ ids = [] } = {}) {
       toQuery.push(id);
     }
   }
-  const batchSize = 5;
+  const batchSize = 2;
   for (let i = 0; i < toQuery.length; i += batchSize) {
     const slice = toQuery.slice(i, i + batchSize);
     await Promise.all(slice.map(async (id) => {
@@ -1567,7 +1592,7 @@ export async function playlists() {
         clearSessionOnAuthError: true
       });
     } catch (err) {
-      if (pageSize > 50 && (!err || err.code !== 'signIn')) {
+      if (pageSize > 50 && (!err || (err.code !== 'signIn' && !err.transientBusy))) {
         pageSize = 50;
         continue;
       }
@@ -1952,7 +1977,7 @@ export async function stream({ id, quality = 'high' }) {
         ...(meta.label ? { label: meta.label } : {})
       };
     } catch (err) {
-      if (err && err.code === 'signIn') throw err;
+      if (err && (err.code === 'signIn' || err.transientBusy)) throw err;
       lastError = err;
     }
   }

@@ -574,7 +574,7 @@ test('does not wipe session on 403, 990000, vague text, or stream 401; clears on
     fetchHandler = async () => jsonRes({
       result: { resultCode: '990000', resultMessage: 'login check busy, cache expire retry' }
     });
-    await assert.rejects(() => plugin.playlists(), (err) => err && err.code === 'unavailable');
+    await assert.rejects(() => plugin.playlists(), (err) => err && err.code === 'network');
     assert.ok(storage.get('hw_session_v1'), '990000 must not wipe session');
 
     // 3. Explicit 401 on non-core stream() throws signIn and logs redacted warning, but keeps session
@@ -679,4 +679,41 @@ test('supports hires (q=5) and spatial Audio Vivid (q=13) with safe fallback and
   assert.equal(sq.type, 'flac');
   assert.equal(sq.quality, 'lossless');
   assert.equal(sq.bitRate, 960);
+});
+
+test('retries transient 990000 System error with backoff and fails fast across stream fallback tiers', async () => {
+  resetMocks();
+  storage.set('hw_session_v1', {
+    token: 'VALID_TOK_FOR_RETRY_TEST',
+    snsUserID: 'UID_RETRY_1',
+    expireTime: '20991231235959',
+    updatedAt: Date.now()
+  });
+
+  // 1. First two calls return 990000, third succeeds transparently
+  let attempts = 0;
+  fetchHandler = async () => {
+    attempts++;
+    if (attempts < 3) {
+      return jsonRes({ result: { resultCode: '990000', resultMessage: 'System error!' } });
+    }
+    return jsonRes({ result: { resultCode: '000000' }, favoriteInfos: [] });
+  };
+  const likedRes = await plugin.liked();
+  assert.equal(attempts, 3);
+  assert.deepEqual(likedRes.tracks, []);
+  assert.ok(storage.get('hw_session_v1'), '990000 retry must keep session');
+
+  // 2. Persistent 990000 in stream() stops after 1 tier (3 attempts total) with friendly busy error
+  settings.set('quality', 'spatial');
+  let streamAttempts = 0;
+  fetchHandler = async () => {
+    streamAttempts++;
+    return jsonRes({ result: { resultCode: '990000', resultMessage: 'System error!' } });
+  };
+  await assert.rejects(
+    () => plugin.stream({ id: '45223730', quality: 'lossless' }),
+    (err) => err && err.code === 'network' && /temporarily busy/i.test(err.message)
+  );
+  assert.equal(streamAttempts, 3, 'Must not amplify 990000 across all 5 quality tiers');
 });
