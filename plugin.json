@@ -1,7 +1,7 @@
 {
   "id": "huawei-music",
   "name": "Huawei Music",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "minAppVersion": "0.0.1",
   "main": "index.js",
   "icon": "icon.svg",
@@ -21,13 +21,15 @@
     {
       "key": "quality",
       "label": "Stream Quality Override",
-      "help": "Leave on Follow App to use the app's audio quality setting. High (320k) and Lossless (FLAC) require a Huawei Music VIP membership.",
+      "help": "Leave on Follow App to use the app's audio quality setting. High/Lossless require VIP; Hi-Res (24bit FLAC) and Spatial Audio (Audio Vivid av3a · HarmonyOS) require Super Music VIP.",
       "type": "select",
       "options": [
         { "value": "", "label": "Follow App Setting" },
         { "value": "standard", "label": "Standard (MP3 128k)" },
         { "value": "high", "label": "High (MP3 320k · VIP)" },
-        { "value": "lossless", "label": "Lossless (FLAC · VIP)" }
+        { "value": "lossless", "label": "Lossless (FLAC · VIP)" },
+        { "value": "hires", "label": "Hi-Res (24bit FLAC · Super VIP)" },
+        { "value": "spatial", "label": "Spatial Audio (Audio Vivid · Super VIP)" }
       ]
     },
     {

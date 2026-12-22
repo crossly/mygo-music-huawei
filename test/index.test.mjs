@@ -597,3 +597,83 @@ test('does not wipe session on 403, 990000, vague text, or stream 401; clears on
     globalThis.host.log = origLog;
   }
 });
+
+test('supports hires (q=5) and spatial Audio Vivid (q=13) with safe fallback and preview filtering', async () => {
+  resetMocks();
+  storage.set('hw_session_v1', {
+    token: 'VALID_TOK_FOR_QUALITY_TEST',
+    snsUserID: 'UID_Q_1',
+    expireTime: '20991231235959',
+    updatedAt: Date.now()
+  });
+
+  // 1. spatial selects q=13 Audio Vivid MP4 first
+  settings.set('quality', 'spatial');
+  const spatialCalls = [];
+  fetchHandler = async (url, init) => {
+    const body = JSON.parse(init.body || '{}');
+    spatialCalls.push(body.qualityType);
+    return jsonRes({
+      result: { resultCode: '000000' },
+      fileURL: 'https://music-atsongs-drcn.dbankcdn.cn/track/spatial_13.mp4',
+      playQuality: '13',
+      type: '1'
+    });
+  };
+  const sp = await plugin.stream({ id: '45223730', quality: 'lossless' });
+  assert.deepEqual(spatialCalls, ['13']);
+  assert.equal(sp.type, 'mp4');
+  assert.equal(sp.quality, 'lossless');
+  assert.equal(sp.bitRate, 900);
+
+  // 2. spatial falls back from unavailable q=13 to q=5 (24bit Hi-Res FLAC)
+  const fallbackCalls = [];
+  fetchHandler = async (url, init) => {
+    const body = JSON.parse(init.body || '{}');
+    fallbackCalls.push(body.qualityType);
+    if (body.qualityType === '13') {
+      return jsonRes({ result: { resultCode: '200004', resultMessage: 'Content file is not correct' } });
+    }
+    if (body.qualityType === '5') {
+      return jsonRes({
+        result: { resultCode: '000000' },
+        fileURL: 'https://music-atsongs-drcn.dbankcdn.cn/track/hires_5.flac',
+        playQuality: '5',
+        type: '1'
+      });
+    }
+    throw new Error('Unexpected qualityType: ' + body.qualityType);
+  };
+  const hr = await plugin.stream({ id: '45223730', quality: 'lossless' });
+  assert.deepEqual(fallbackCalls, ['13', '5']);
+  assert.equal(hr.type, 'flac');
+  assert.equal(hr.quality, 'lossless');
+  assert.equal(hr.bitRate, 1500);
+
+  // 3. hires rejects silent preview downgrade (type=2) and falls back to q=3 SQ FLAC
+  settings.set('quality', 'hires');
+  const hiresCalls = [];
+  fetchHandler = async (url, init) => {
+    const body = JSON.parse(init.body || '{}');
+    hiresCalls.push(body.qualityType);
+    if (body.qualityType === '5') {
+      return jsonRes({
+        result: { resultCode: '000000' },
+        fileURL: 'https://music-pics-drcn.dbankcdn.cn/preview/clip.mp3',
+        playQuality: '1',
+        type: '2'
+      });
+    }
+    return jsonRes({
+      result: { resultCode: '000000' },
+      fileURL: 'https://music-common-drcn.dbankcdn.cn/track/sq_3.flac',
+      playQuality: '3',
+      type: '1'
+    });
+  };
+  const sq = await plugin.stream({ id: '6510211', quality: 'high' });
+  assert.deepEqual(hiresCalls, ['5', '3']);
+  assert.equal(sq.type, 'flac');
+  assert.equal(sq.quality, 'lossless');
+  assert.equal(sq.bitRate, 960);
+});

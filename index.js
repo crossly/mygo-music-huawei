@@ -1838,8 +1838,8 @@ function isPreviewStream(doc, fileUrl) {
   const lowerUrl = String(fileUrl || '').toLowerCase();
   if (
     lowerUrl.includes('/preview/') ||
-    /-64k-ftd-p\.(mp3|m4a)/i.test(lowerUrl) ||
-    /-p\.(mp3|m4a|flac)(\?|$)/i.test(lowerUrl)
+    /-64k-ftd-p\.(mp3|m4a|mp4)/i.test(lowerUrl) ||
+    /-p\.(mp3|m4a|flac|mp4)(\?|$)/i.test(lowerUrl)
   ) {
     return true;
   }
@@ -1859,12 +1859,19 @@ function detectStreamMeta(doc, fileUrl, requestedCode) {
 
   let type = 'mp3';
   if (codec.includes('flac') || lowerUrl.includes('.flac')) type = 'flac';
+  else if (codec.includes('mp4') || lowerUrl.includes('.mp4')) type = 'mp4';
   else if (codec.includes('m4a') || codec.includes('aac') || lowerUrl.includes('.m4a')) type = 'm4a';
   else if (codec.includes('ogg') || lowerUrl.includes('.ogg')) type = 'ogg';
 
   let quality = 'standard';
   let bitRate = 128;
-  if (type === 'flac' || reportedCode === '3' || reportedCode === '5') {
+  if (reportedCode === '13' || reportedCode === '16') {
+    quality = 'lossless';
+    bitRate = 900;
+  } else if (reportedCode === '5' || reportedCode === '6' || reportedCode === '7') {
+    quality = 'lossless';
+    bitRate = 1500;
+  } else if (type === 'flac' || reportedCode === '3') {
     quality = 'lossless';
     bitRate = 960;
   } else if (reportedCode === '2') {
@@ -1900,9 +1907,13 @@ export async function stream({ id, quality = 'high' }) {
   const override = readSetting('quality');
   const effectiveQuality = override || quality || 'high';
   const qualityOrder =
-    effectiveQuality === 'lossless'
-      ? ['3', '2', '1']
-      : (effectiveQuality === 'high' ? ['2', '1'] : ['1']);
+    effectiveQuality === 'spatial'
+      ? ['13', '5', '3', '2', '1']
+      : (effectiveQuality === 'hires'
+        ? ['5', '3', '2', '1']
+        : (effectiveQuality === 'lossless'
+          ? ['3', '2', '1']
+          : (effectiveQuality === 'high' ? ['2', '1'] : ['1'])));
 
   let previewFallback = null;
   let lastError = null;
