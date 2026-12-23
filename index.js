@@ -4,6 +4,7 @@
 const OAUTH_AUTHORIZE_URL = 'https://oauth-login.platform.hicloud.com/oauth2/v3/authorize';
 const OAUTH_TOKEN_URL = 'https://oauth-login.cloud.huawei.com/oauth2/v3/token';
 const API_BASE_URL = 'https://api-drcn.music.dbankcloud.cn';
+const API_FALLBACK_BASE_URL = 'https://api-drcn.music.hicloud.com';
 const OAUTH_CLIENT_ID = '101444301';
 const OAUTH_REDIRECT_URI = 'hms://redirect_uri';
 const OAUTH_SCOPE = 'openid profile';
@@ -30,11 +31,18 @@ let likedSetAt = 0;
 let likedSetComplete = false;
 let likedSetInflight = null;
 let transientCooldownUntil = 0;
+let lastAuthActivityAt = 0;
+let wakeInflight = null;
+let wakeCooldownUntil = 0;
+let privateFmDisabledUntil = 0;
 let cachedSessionOwnerKey = '';
 const LIKED_SET_TTL_MS = 2 * 60 * 1000;
 const SHORT_LIST_CACHE_TTL_MS = 20 * 1000;
 const SIMILAR_CACHE_TTL_MS = 10 * 60 * 1000;
 const TRANSIENT_COOLDOWN_MS = 15 * 1000;
+const WAKE_COOLDOWN_MS = 30 * 1000;
+const SESSION_STALE_MS = 8 * 60 * 1000;
+const PRIVATE_FM_RETRY_MS = 30 * 60 * 1000;
 let recentCache = null;
 let recentCacheAt = 0;
 let recentInflight = null;
@@ -61,6 +69,9 @@ function clearSessionCaches() {
   playlistsInflight = null;
   similarTracksCache.clear();
   transientCooldownUntil = 0;
+  lastAuthActivityAt = 0;
+  wakeCooldownUntil = 0;
+  privateFmDisabledUntil = 0;
 }
 
 function ensureCacheOwner(session) {
@@ -385,13 +396,18 @@ function delayMs(ms) {
 }
 
 const TRANSIENT_RETRY_DELAYS_MS = [400, 1000];
+const WAKE_PATH = '/music-userbehavior-service/v3/service/favorite/simple/all';
 
-async function huaweiRequest(method, path, { query, body, auth = false, token, clearSessionOnAuthError = false, retry = true } = {}) {
-  let effectiveToken = token || '';
-  if (auth && !effectiveToken) {
-    effectiveToken = requireSession().token;
-  }
-  let url = API_BASE_URL + path;
+function markAuthActive() {
+  lastAuthActivityAt = Date.now();
+}
+
+function isSessionStale() {
+  return lastAuthActivityAt > 0 && Date.now() - lastAuthActivityAt > SESSION_STALE_MS;
+}
+
+function buildQueryUrl(baseUrl, path, query) {
+  let url = baseUrl + path;
   if (query && typeof query === 'object') {
     const pairs = [];
     for (const key of Object.keys(query)) {
@@ -411,84 +427,175 @@ async function huaweiRequest(method, path, { query, body, auth = false, token, c
       url += (url.includes('?') ? '&' : '?') + pairs.join('&');
     }
   }
+  return url;
+}
 
-  const maxAttempts = retry ? (1 + TRANSIENT_RETRY_DELAYS_MS.length) : 1;
-  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+async function performRequest(baseUrl, method, path, { query, body, headers } = {}) {
+  const url = buildQueryUrl(baseUrl, path, query);
+  const init = { method, headers };
+  if (body !== undefined && body !== null) {
+    init.body = typeof body === 'string' ? body : JSON.stringify(body);
+  }
+  let res;
+  let rawText = '';
+  try {
+    res = await fetch(url, init);
+    rawText = await res.text();
+  } catch (fetchErr) {
+    const safeMsg = scrubLogDetail(fetchErr && fetchErr.message ? fetchErr.message : String(fetchErr));
+    throw makeError('network', safeMsg || 'Network request failed');
+  }
+  let data = null;
+  if (rawText && rawText.trim().length > 0) {
+    try {
+      const parsed = JSON.parse(rawText);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) data = parsed;
+    } catch (_) {}
+  }
+  const resObj = data && data.result && typeof data.result === 'object' ? data.result : null;
+  const code = resObj && resObj.resultCode !== undefined ? String(resObj.resultCode) : '';
+  const detail = resObj
+    ? safeStr(resObj.resultMessage || resObj.resultDesc || resObj.resultMsg || resObj.message, 200)
+    : '';
+  const ok = res.status >= 200 && res.status < 300 && !(data && data.error !== undefined) && code === '000000';
+  return { res, data, code, detail, ok };
+}
+
+function isTransientOutcome(out) {
+  return out.code === '990000' || out.res.status === 502 || out.res.status === 503 || out.res.status === 504;
+}
+
+// One anonymous, user-keyed read (no token) that re-hydrates the server-side session cache,
+// recovering authenticated requests from the cold-session 990000 "System error" quirk.
+async function wakeSession(snsUserID) {
+  if (!snsUserID) return false;
+  if (wakeInflight) return wakeInflight;
+  if (Date.now() < wakeCooldownUntil) return false;
+  wakeInflight = (async () => {
+    try {
+      const out = await performRequest(API_BASE_URL, 'POST', WAKE_PATH, {
+        body: { targetSnsUserID: snsUserID, start: 0, limit: 1, contentTypes: [1] },
+        headers: {
+          'User-Agent': CLIENT_USER_AGENT,
+          'Accept': 'application/json',
+          'Content-Type': 'application/json'
+        }
+      });
+      if (out.ok) {
+        wakeCooldownUntil = Date.now() + WAKE_COOLDOWN_MS;
+        markAuthActive();
+        return true;
+      }
+      return false;
+    } catch (_) {
+      return false;
+    } finally {
+      wakeInflight = null;
+    }
+  })();
+  return wakeInflight;
+}
+
+async function huaweiRequest(method, path, { query, body, auth = false, token, clearSessionOnAuthError = false, retry = true } = {}) {
+  let effectiveToken = token || '';
+  let effectiveUid = '';
+  if (auth) {
+    if (!effectiveToken) {
+      const session = requireSession();
+      effectiveToken = session.token;
+      effectiveUid = session.snsUserID;
+    } else {
+      const stored = getStoredSession();
+      if (stored && stored.token === effectiveToken) effectiveUid = stored.snsUserID;
+    }
+  }
+  const buildHeaders = () => {
     const headers = {
       'Authorization': buildDigestHeader(effectiveToken),
       'User-Agent': CLIENT_USER_AGENT,
       'Accept': 'application/json'
     };
-    const init = { method, headers };
-    if (body !== undefined && body !== null) {
-      headers['Content-Type'] = 'application/json';
-      init.body = typeof body === 'string' ? body : JSON.stringify(body);
-    }
+    if (effectiveUid) headers['x-uid'] = effectiveUid;
+    if (body !== undefined && body !== null) headers['Content-Type'] = 'application/json';
+    return headers;
+  };
 
-    let res;
-    let rawText = '';
-    try {
-      res = await fetch(url, init);
-      rawText = await res.text();
-    } catch (fetchErr) {
-      const safeMsg = scrubLogDetail(fetchErr && fetchErr.message ? fetchErr.message : String(fetchErr));
-      throw makeError('network', safeMsg || 'Network request failed');
-    }
-    let data = null;
-    if (rawText && rawText.trim().length > 0) {
-      try {
-        const parsed = JSON.parse(rawText);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) data = parsed;
-      } catch (_) {}
-    }
+  // Proactive keep-warm: after a long idle stretch within this VM, re-hydrate before the real call.
+  if (auth && effectiveUid && isSessionStale()) {
+    await wakeSession(effectiveUid);
+  }
 
-    const resObj = data && data.result && typeof data.result === 'object' ? data.result : null;
-    const code = resObj && resObj.resultCode !== undefined ? String(resObj.resultCode) : '';
-    const detail = resObj
-      ? safeStr(resObj.resultMessage || resObj.resultDesc || resObj.resultMsg || resObj.message, 200)
-      : '';
-
-    const ok = res.status >= 200 && res.status < 300 && !(data && data.error !== undefined) && code === '000000';
-    if (ok) {
+  const maxAttempts = retry ? (1 + TRANSIENT_RETRY_DELAYS_MS.length) : 1;
+  let out = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    out = await performRequest(API_BASE_URL, method, path, { query, body, headers: buildHeaders() });
+    if (out.ok) {
+      markAuthActive();
       transientCooldownUntil = 0;
-      return data;
+      return out.data;
     }
-
-    const isTransient = code === '990000' || res.status === 502 || res.status === 503 || res.status === 504;
-    if (isTransient && retry && attempt < TRANSIENT_RETRY_DELAYS_MS.length) {
+    if (isTransientOutcome(out) && retry && attempt < TRANSIENT_RETRY_DELAYS_MS.length) {
       logWarn(
-        `transient error on ${method} ${path} status=${res.status} code=${code || 'none'} retry=${attempt + 1}/${TRANSIENT_RETRY_DELAYS_MS.length}`
+        `transient error on ${method} ${path} status=${out.res.status} code=${out.code || 'none'} retry=${attempt + 1}/${TRANSIENT_RETRY_DELAYS_MS.length}`
       );
       await delayMs(TRANSIENT_RETRY_DELAYS_MS[attempt]);
       continue;
     }
-
-    if (auth && isAuthError(res.status, code, detail)) {
-      const safeDetail = scrubLogDetail(detail);
-      logWarn(
-        `auth error on ${method} ${path} status=${res.status} code=${code || 'none'} clear=${clearSessionOnAuthError ? 'yes' : 'no'}${safeDetail ? ` detail="${safeDetail}"` : ''}`
-      );
-      if (clearSessionOnAuthError && !token) {
-        storeSet(SESSION_KEY, null);
-        clearSessionCaches();
-      }
-      throw makeError('signIn', tr('Huawei Music session expired, please sign in again'));
-    }
-    if (auth && (res.status === 403 || code === '990000' || code === '990006')) {
-      const safeDetail = scrubLogDetail(detail);
-      logWarn(
-        `non-fatal auth-adjacent error on ${method} ${path} status=${res.status} code=${code || 'none'}${safeDetail ? ` detail="${safeDetail}"` : ''}`
-      );
-    }
-    if (isTransient) {
-      transientCooldownUntil = Date.now() + TRANSIENT_COOLDOWN_MS;
-      const busyErr = makeError('network', tr('Huawei Music service is temporarily busy, please try again shortly'));
-      busyErr.transientBusy = true;
-      throw busyErr;
-    }
-    const errMsg = detail || `HTTP ${res.status}${code ? ` (${code})` : ''}`;
-    throw makeError(res.status >= 500 || res.status === 0 ? 'network' : 'unavailable', errMsg);
+    break;
   }
+
+  // Recovery for the cold-session 990000: wake once and retry, then fail over to the
+  // alternate fronting host (same backend microservices). Only for retryable calls.
+  if (retry && out.code === '990000') {
+    if (auth && effectiveUid && (await wakeSession(effectiveUid))) {
+      out = await performRequest(API_BASE_URL, method, path, { query, body, headers: buildHeaders() });
+      if (out.ok) {
+        markAuthActive();
+        transientCooldownUntil = 0;
+        return out.data;
+      }
+    }
+    if (out.code === '990000') {
+      const fallbackOut = await performRequest(API_FALLBACK_BASE_URL, method, path, { query, body, headers: buildHeaders() });
+      if (fallbackOut.ok) {
+        markAuthActive();
+        transientCooldownUntil = 0;
+        return fallbackOut.data;
+      }
+      out = fallbackOut;
+    }
+  }
+
+  const res = out.res;
+  const code = out.code;
+  const detail = out.detail;
+  const isTransient = isTransientOutcome(out);
+
+  if (auth && isAuthError(res.status, code, detail)) {
+    const safeDetail = scrubLogDetail(detail);
+    logWarn(
+      `auth error on ${method} ${path} status=${res.status} code=${code || 'none'} clear=${clearSessionOnAuthError ? 'yes' : 'no'}${safeDetail ? ` detail="${safeDetail}"` : ''}`
+    );
+    if (clearSessionOnAuthError && !token) {
+      storeSet(SESSION_KEY, null);
+      clearSessionCaches();
+    }
+    throw makeError('signIn', tr('Huawei Music session expired, please sign in again'));
+  }
+  if (auth && (res.status === 403 || code === '990000' || code === '990006')) {
+    const safeDetail = scrubLogDetail(detail);
+    logWarn(
+      `non-fatal auth-adjacent error on ${method} ${path} status=${res.status} code=${code || 'none'}${safeDetail ? ` detail="${safeDetail}"` : ''}`
+    );
+  }
+  if (isTransient) {
+    transientCooldownUntil = Date.now() + TRANSIENT_COOLDOWN_MS;
+    const busyErr = makeError('network', tr('Huawei Music service is temporarily busy, please try again shortly'));
+    busyErr.transientBusy = true;
+    throw busyErr;
+  }
+  const errMsg = detail || `HTTP ${res.status}${code ? ` (${code})` : ''}`;
+  throw makeError(res.status >= 500 || res.status === 0 ? 'network' : 'unavailable', errMsg);
 }
 
 function decodeJwtPayload(jwt) {
@@ -654,6 +761,7 @@ async function completeWithAccessToken(accessToken, idToken) {
   };
   storeSet(SESSION_KEY, session);
   storeSet(PENDING_AUTH_KEY, null);
+  markAuthActive();
   return {
     id: session.snsUserID,
     name: session.accountName,
@@ -774,6 +882,7 @@ async function applyManualCredential(rawText) {
     };
     storeSet(SESSION_KEY, session);
     storeSet(PENDING_AUTH_KEY, null);
+    markAuthActive();
     return { id: session.snsUserID, name: session.accountName };
   }
   if (parsed.kind === 'unrecognized') {
@@ -2258,12 +2367,69 @@ const GENRE_CATALOG = [
   { slug: 'acg', titleKey: 'ACG & Anime', descKey: 'Anime themes and game soundtracks', query: '动漫 ACG' }
 ];
 
+const PRIVATE_FM_PATH = '/music-recommend-service/v1/service/recommend/privatefm';
+
+function pickRecommendedInner(item) {
+  if (!item || typeof item !== 'object') return null;
+  return (
+    (item.songSimpleInfo && typeof item.songSimpleInfo === 'object') ? item.songSimpleInfo :
+    (item.songInfo && typeof item.songInfo === 'object') ? item.songInfo :
+    (item.recommendInfo && typeof item.recommendInfo === 'object') ? item.recommendInfo :
+    (item.songBaseInfo && typeof item.songBaseInfo === 'object') ? item.songBaseInfo :
+    (item.contentInfo && typeof item.contentInfo === 'object') ? item.contentInfo :
+    item
+  );
+}
+
+async function fetchPrivateFm(seedTrackId, limit = 12) {
+  if (Date.now() < privateFmDisabledUntil) return [];
+  const songId = safeStr(seedTrackId, 128);
+  try {
+    const doc = await huaweiRequest('POST', PRIVATE_FM_PATH, {
+      body: {
+        rcmMode: '1',
+        rcmScenario: '1',
+        refInfo: JSON.stringify({ songCode: songId })
+      },
+      auth: true,
+      retry: false
+    });
+    const raw = Array.isArray(doc && doc.listRcmInfos) ? doc.listRcmInfos : [];
+    const tracks = [];
+    const seen = new Set(songId ? [songId] : []);
+    for (const item of raw) {
+      const inner = pickRecommendedInner(item);
+      if (!inner || !isTrackOnline(inner)) continue;
+      const t = normalizeTrack(inner);
+      if (!t || seen.has(t.id)) continue;
+      seen.add(t.id);
+      tracks.push(t);
+      if (tracks.length >= limit) break;
+    }
+    if (tracks.length === 0) {
+      privateFmDisabledUntil = Date.now() + PRIVATE_FM_RETRY_MS;
+    }
+    return tracks;
+  } catch (_) {
+    privateFmDisabledUntil = Date.now() + PRIVATE_FM_RETRY_MS;
+    return [];
+  }
+}
+
 async function resolveSimilarFromTrack(trackId, limit = 12) {
   const songId = safeStr(trackId, 128);
   if (!songId) return [];
   const cached = similarTracksCache.get(songId);
   if (cached && Date.now() - cached.at < SIMILAR_CACHE_TTL_MS) {
     return cached.tracks.slice(0, limit);
+  }
+  if (getStoredSession()) {
+    const fmTracks = await fetchPrivateFm(songId, limit);
+    if (fmTracks.length > 0) {
+      similarTracksCache.set(songId, { tracks: fmTracks.slice(), at: Date.now() });
+      trimLru(similarTracksCache, 30);
+      return fmTracks.slice(0, limit);
+    }
   }
   try {
     const doc = await huaweiRequest('GET', '/music-metacontent-service/v1/service/song/detail/bysongcode', {

@@ -710,18 +710,24 @@ test('retries transient 990000 System error with backoff and fails fast across s
   assert.deepEqual(likedRes.tracks, []);
   assert.ok(storage.get('hw_session_v1'), '990000 retry must keep session');
 
-  // 2. Persistent 990000 in stream() stops after 1 tier (3 attempts total) with friendly busy error
+  // 2. Persistent 990000 in stream() stays on the first quality tier: 3 backoff attempts +
+  //    1 anonymous wake + 1 alternate-host fallback, then fails fast with the friendly busy error
   settings.set('quality', 'spatial');
   let streamAttempts = 0;
-  fetchHandler = async () => {
+  const streamedTiers = new Set();
+  fetchHandler = async (url, init) => {
     streamAttempts++;
+    if (String(url).includes('/file/bycontentcode') && init && init.body) {
+      streamedTiers.add(JSON.parse(init.body).qualityType);
+    }
     return jsonRes({ result: { resultCode: '990000', resultMessage: 'System error!' } });
   };
   await assert.rejects(
     () => plugin.stream({ id: '45223730', quality: 'lossless' }),
     (err) => err && err.code === 'network' && /temporarily busy/i.test(err.message)
   );
-  assert.equal(streamAttempts, 3, 'Must not amplify 990000 across all 5 quality tiers');
+  assert.deepEqual([...streamedTiers], ['13'], 'Must not fan out 990000 across all 5 quality tiers');
+  assert.equal(streamAttempts, 5, '3 primary retries + 1 anonymous wake + 1 alternate-host fallback');
 });
 
 test('isLiked batches into 1 favorite/simple/all call and stops immediately on 990000 with zero retries', async () => {
@@ -903,7 +909,7 @@ test('v0.1.9: caches home/recent/playlists, filters offline tracks, guards AUDIO
     () => plugin.playlist({ id: 'PL_OWN_1' }),
     (err) => err && err.transientBusy === true && err.code === 'network'
   );
-  assert.equal(ownedV4Calls, 3);
+  assert.equal(ownedV4Calls, 4, '3 primary attempts + 1 alternate-host fallback');
   assert.equal(ownedV1Calls, 0, 'Must not fall through to v1 after v4 transientBusy');
 
   // 5. recent/playlists/similar cache dedupe + seedArtist empty fallback + deletePlaylist cleans kind map
@@ -1012,4 +1018,213 @@ test('v0.1.9: caches home/recent/playlists, filters offline tracks, guards AUDIO
   assert.equal(favCalls, 1, 'isLiked must reuse liked({ offset: 0 }) snapshot');
   assert.equal(warmLiked.L_1, true);
   assert.equal(warmLiked.L_2, false);
+});
+
+test('v0.1.10: sends x-uid header on authenticated requests only, never on public search', async () => {
+  resetMocks();
+  await plugin.signOut();
+  storage.set('hw_session_v1', {
+    token: 'TOK_UID_SECRET',
+    snsUserID: 'UID_HEADER_1',
+    expireTime: '20991231235959',
+    updatedAt: Date.now()
+  });
+
+  const seen = [];
+  fetchHandler = async (url, init) => {
+    seen.push({ url, headers: init.headers || {} });
+    if (url.includes('/favorite/simple/all')) {
+      return jsonRes({ result: { resultCode: '000000' }, favoriteInfos: [] });
+    }
+    if (url.includes('/fuzzysearch')) {
+      return jsonRes({ result: { resultCode: '000000' }, songSimpleInfos: [] });
+    }
+    throw new Error('Unexpected URL: ' + url);
+  };
+
+  await plugin.liked({ offset: 0 });
+  await plugin.search({ query: 'test', kind: 'tracks' });
+
+  const authReq = seen.find((r) => r.url.includes('/favorite/simple/all'));
+  const publicReq = seen.find((r) => r.url.includes('/fuzzysearch'));
+  assert.ok(authReq, 'Expected authenticated favorite request');
+  assert.equal(authReq.headers['x-uid'], 'UID_HEADER_1');
+  assert.ok(publicReq, 'Expected public search request');
+  assert.equal(publicReq.headers['x-uid'], undefined);
+});
+
+test('v0.1.10: 990000 triggers one anonymous wake then retries the authenticated request successfully', async () => {
+  resetMocks();
+  await plugin.signOut();
+  storage.set('hw_session_v1', {
+    token: 'TOK_WAKE_SECRET',
+    snsUserID: 'UID_WAKE_1',
+    expireTime: '20991231235959',
+    updatedAt: Date.now()
+  });
+
+  let authCalls = 0;
+  let wakeCalls = 0;
+  let wakeBody = null;
+  fetchHandler = async (url, init) => {
+    const isFav = url.includes('/favorite/simple/all');
+    const hasAuth = Boolean(init && init.headers && init.headers.Authorization);
+    if (isFav && !hasAuth) {
+      wakeCalls++;
+      wakeBody = JSON.parse(init.body || '{}');
+      return jsonRes({ result: { resultCode: '000000' }, favoriteInfos: [] });
+    }
+    if (isFav && hasAuth) {
+      authCalls++;
+      if (authCalls <= 3) {
+        return jsonRes({ result: { resultCode: '990000', resultMessage: 'System error!' } });
+      }
+      return jsonRes({
+        result: { resultCode: '000000' },
+        favoriteInfos: [{ contentID: 'WAKE_OK_1', contentName: 'Recovered' }]
+      });
+    }
+    throw new Error('Unexpected URL: ' + url);
+  };
+
+  const res = await plugin.liked({ offset: 0 });
+  assert.equal(authCalls, 4, '3 backoff attempts on primary host, then 1 wake-triggered retry');
+  assert.equal(wakeCalls, 1, 'Exactly one anonymous wake request');
+  assert.equal(wakeBody.targetSnsUserID, 'UID_WAKE_1');
+  assert.equal(wakeBody.limit, 1);
+  assert.equal(res.tracks.length, 1);
+  assert.equal(res.tracks[0].id, 'WAKE_OK_1');
+});
+
+test('v0.1.10: 990000 falls over to api-drcn.music.hicloud.com when wake cannot recover', async () => {
+  resetMocks();
+  await plugin.signOut();
+  storage.set('hw_session_v1', {
+    token: 'TOK_FALLBACK_SECRET',
+    snsUserID: 'UID_FALLBACK_1',
+    expireTime: '20991231235959',
+    updatedAt: Date.now()
+  });
+
+  let mainCalls = 0;
+  let fallbackCalls = 0;
+  fetchHandler = async (url) => {
+    const host = new URL(url).hostname;
+    if (host === 'api-drcn.music.hicloud.com') {
+      fallbackCalls++;
+      return jsonRes({
+        result: { resultCode: '000000' },
+        favoriteInfos: [{ contentID: 'FALLBACK_OK_1', contentName: 'From Alternate Host' }]
+      });
+    }
+    mainCalls++;
+    return jsonRes({ result: { resultCode: '990000', resultMessage: 'System error!' } });
+  };
+
+  const res = await plugin.liked({ offset: 0 });
+  assert.equal(mainCalls, 4, '3 primary attempts + 1 anonymous wake on the primary host');
+  assert.equal(fallbackCalls, 1, 'One attempt on the alternate fronting host');
+  assert.equal(res.tracks.length, 1);
+  assert.equal(res.tracks[0].id, 'FALLBACK_OK_1');
+});
+
+test('v0.1.10: resolveSimilarFromTrack prefers single-call recommend/privatefm and parses listRcmInfos', async () => {
+  resetMocks();
+  await plugin.signOut();
+  storage.set('hw_session_v1', {
+    token: 'TOK_FM_SECRET',
+    snsUserID: 'UID_FM_1',
+    expireTime: '20991231235959',
+    updatedAt: Date.now()
+  });
+
+  let privateFmCalls = 0;
+  let detailCalls = 0;
+  fetchHandler = async (url, init) => {
+    if (url.includes('/recommend/privatefm')) {
+      privateFmCalls++;
+      const body = JSON.parse(init.body || '{}');
+      assert.equal(body.rcmMode, '1');
+      assert.equal(body.rcmScenario, '1');
+      assert.equal(JSON.parse(body.refInfo).songCode, 'SEED_FM');
+      return jsonRes({
+        result: { resultCode: '000000' },
+        listRcmInfos: [
+          { songSimpleInfo: { contentID: 'FM_1', contentName: 'FM One', status: '1' } },
+          { songSimpleInfo: { contentID: 'FM_2', contentName: 'FM Two', status: '1' } },
+          { songSimpleInfo: { contentID: 'SEED_FM', contentName: 'Seed Duplicate', status: '1' } }
+        ]
+      });
+    }
+    if (url.includes('/song/detail/bysongcode')) {
+      detailCalls++;
+      return jsonRes({ result: { resultCode: '000000' }, songInfo: {} });
+    }
+    if (url.includes('/recentlyplayed/query')) {
+      return jsonRes({
+        result: { resultCode: '000000' },
+        contentSimpleInfos: [
+          { contentID: 'SEED_FM', contentName: 'Seed Track', artistName: 'Seed Artist', status: '1' }
+        ]
+      });
+    }
+    return jsonRes({ result: { resultCode: '000000' } });
+  };
+
+  const homeData = await plugin.home();
+  const simSec = homeData.sections.find((s) => s.title === 'Similar to Your Listening');
+  assert.ok(simSec, 'Expected similar tracks section from privatefm');
+  assert.deepEqual(simSec.tracks.map((t) => t.id), ['FM_1', 'FM_2']);
+  assert.equal(privateFmCalls, 1, 'One privatefm call replaces many song/detail calls');
+  assert.equal(detailCalls, 0, 'Must not fall back to per-track detail lookups when privatefm succeeds');
+});
+
+test('v0.1.10: falls back to similarTracks detail path when privatefm is unavailable', async () => {
+  resetMocks();
+  await plugin.signOut();
+  storage.set('hw_session_v1', {
+    token: 'TOK_FM_FALLBACK',
+    snsUserID: 'UID_FM_FALLBACK',
+    expireTime: '20991231235959',
+    updatedAt: Date.now()
+  });
+
+  let privateFmCalls = 0;
+  fetchHandler = async (url) => {
+    if (url.includes('/recommend/privatefm')) {
+      privateFmCalls++;
+      return jsonRes({ result: { resultCode: '400', resultMessage: 'Parameter is not valid' } }, 400);
+    }
+    if (url.includes('/recentlyplayed/query')) {
+      return jsonRes({
+        result: { resultCode: '000000' },
+        contentSimpleInfos: [{ contentID: 'SEED_FB', contentName: 'Seed FB', artistName: 'A', status: '1' }]
+      });
+    }
+    if (url.includes('/song/detail/bysongcode')) {
+      const code = new URL(url).searchParams.get('songCode');
+      if (code === 'SEED_FB') {
+        return jsonRes({
+          result: { resultCode: '000000' },
+          songInfo: {
+            contentID: 'SEED_FB',
+            contentName: 'Seed FB',
+            status: '1',
+            contentExInfo: JSON.stringify({ associations: { similarTracks: 'SIM_FB' } })
+          }
+        });
+      }
+      return jsonRes({
+        result: { resultCode: '000000' },
+        songInfo: { contentID: 'SIM_FB', contentName: 'Similar FB', status: '1' }
+      });
+    }
+    return jsonRes({ result: { resultCode: '000000' } });
+  };
+
+  const homeData = await plugin.home();
+  const simSec = homeData.sections.find((s) => s.title === 'Similar to Your Listening');
+  assert.ok(simSec, 'Expected similar tracks fallback section');
+  assert.deepEqual(simSec.tracks.map((t) => t.id), ['SIM_FB']);
+  assert.equal(privateFmCalls, 1, 'privatefm tried once before falling back');
 });

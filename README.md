@@ -28,6 +28,7 @@
 
 - `oauth-login.platform.hicloud.com` / `oauth-login.cloud.huawei.com`：华为账号 OAuth2 PKCE 授权与令牌交换
 - `api-drcn.music.dbankcloud.cn`：华为音乐内容、歌单、播放与会员接口
+- `api-drcn.music.hicloud.com`：同一套接口的备用前置域名（主域返回 `990000` 时兜底）
 - `*.dbankcdn.cn` / `*.tingmall.com` / `*.kuke.com`：音频流、专辑封面与歌词 CDN
 
 ## 开发与测试
