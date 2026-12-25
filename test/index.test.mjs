@@ -358,7 +358,78 @@ test('playlist CRUD and favorites hit verified Huawei endpoints', async () => {
   assert.ok(calls.some((c) => c.url.includes('/favorite/delete') && c.body.contentID === '1082313'));
 });
 
-test('desktop fallback waits with signInPrompt and resolves when manualAuth callback is pasted', async () => {
+test('desktop MyGo Music uses Huawei OAuth2 Device Flow QR code with PKCE automatically', async () => {
+  resetMocks();
+  const origPrompt = globalThis.host.signInPrompt;
+  const prompts = [];
+  globalThis.host.signInPrompt = (p) => { prompts.push(p); };
+  mockWebSignIn = async () => {
+    throw new Error("webSignIn needs the names of the cookies that say it's done, as until");
+  };
+
+  let sentChallenge = '';
+  let pollCount = 0;
+  fetchHandler = async (url, init) => {
+    if (url.includes('/oauth2/v3/device/code')) {
+      const body = new URLSearchParams(String(init.body || ''));
+      assert.equal(body.get('client_id'), '101444301');
+      assert.equal(body.get('code_challenge_method'), 'S256');
+      sentChallenge = body.get('code_challenge');
+      return jsonRes({
+        interval: 0.01,
+        device_code: 'DEV_CODE_ABC',
+        user_code: 'ABCD1234',
+        expire_in: 1800,
+        scan_expire_in: 120,
+        verification_url: 'https://oauth-login1.cloud.huawei.com/oauth2/v3/device'
+      });
+    }
+    if (url.includes('/oauth2/v3/token')) {
+      pollCount++;
+      const body = new URLSearchParams(String(init.body || ''));
+      assert.equal(body.get('grant_type'), 'device_code');
+      assert.equal(body.get('code'), 'DEV_CODE_ABC');
+      const verifier = body.get('code_verifier');
+      assert.equal(crypto.createHash('sha256').update(verifier).digest('base64url'), sentChallenge);
+      if (pollCount === 1) {
+        return jsonRes({ error: 1101, error_description: 'user code not scan', sub_error: 20411 }, 400);
+      }
+      if (pollCount === 2) {
+        return jsonRes({ error: 1101, error_description: 'user consent not exist', sub_error: 20412 }, 400);
+      }
+      return jsonRes({ access_token: 'AT_DEVICE_QR', expires_in: 3600 });
+    }
+    if (url.includes('/userinfo/loginex')) {
+      return jsonRes({
+        result: { resultCode: '000000' },
+        token: 'QR_TOK',
+        snsUserID: 'QR_UID',
+        expireTime: '20991231235959'
+      });
+    }
+    if (url.includes('/subscription/detail')) {
+      return jsonRes({ result: { resultCode: '000000' }, domainSubInfos: [] });
+    }
+    throw new Error('Unexpected URL: ' + url);
+  };
+
+  try {
+    // Even if a stale consumed loginCallback?ticket=... URL was left in manualAuth,
+    // signIn should seamlessly proceed to QR Device Flow instead of trapping the user.
+    settings.set('manualAuth', 'https://oauth-login1.cloud.huawei.com/oauth2/v3/loginCallback?ticket=1ST-STALE-cas');
+    const acc = await plugin.signIn();
+    assert.equal(acc.id, 'QR_UID');
+    assert.equal(pollCount, 3);
+    assert.ok(prompts.length >= 2);
+    assert.equal(prompts[0].qr, 'https://oauth-login1.cloud.huawei.com/oauth2/v3/device?user_code=ABCD1234');
+    assert.ok(prompts[0].text.includes('ABCD1234'));
+    assert.ok(prompts[1].text.includes('Confirm'));
+  } finally {
+    globalThis.host.signInPrompt = origPrompt;
+  }
+});
+
+test('desktop fallback waits with signInPrompt when device_code fails and resolves on manualAuth callback', async () => {
   resetMocks();
   let openedUrl = '';
   let promptText = '';
@@ -372,6 +443,9 @@ test('desktop fallback waits with signInPrompt and resolves when manualAuth call
 
   let tokenExchangeCalls = 0;
   fetchHandler = async (url) => {
+    if (url.includes('/oauth2/v3/device/code')) {
+      return jsonRes({ error: 500, error_description: 'service unavailable' }, 503);
+    }
     if (url.includes('/oauth2/v3/token')) {
       tokenExchangeCalls++;
       return jsonRes({ access_token: 'AT_DESKTOP', expires_in: 3600 });
@@ -415,7 +489,7 @@ test('desktop fallback waits with signInPrompt and resolves when manualAuth call
   }
 });
 
-test('manualAuth exchanges loginCallback?ticket=... URL and rejects unrecognized URLs clearly', async () => {
+test('manualAuth exchanges loginCallback?ticket=... URL (including authorizeConfirm step)', async () => {
   resetMocks();
   const origOpenURL = globalThis.host.openURL;
   const origPrompt = globalThis.host.signInPrompt;
@@ -427,18 +501,30 @@ test('manualAuth exchanges loginCallback?ticket=... URL and rejects unrecognized
   };
 
   let ajaxLoginBody = '';
+  let confirmCalled = false;
   fetchHandler = async (url, init) => {
+    if (url.includes('/oauth2/v3/device/code')) {
+      return jsonRes({ error: 500 }, 503);
+    }
     if (url === 'https://oauth-login1.cloud.huawei.com/oauth2/ajax/login') {
       assert.equal(init.headers.interfaceVersion, 'v3');
       ajaxLoginBody = String(init.body || '');
+      return jsonRes({
+        isSuccess: 'true',
+        cVersion: '6.1.0.300',
+        signatureInfo: { client_id: '101444301', flowID: 'FLOW_1', v: 'SIG_1' }
+      });
+    }
+    if (url === 'https://oauth-login1.cloud.huawei.com/oauth2/ajax/authorizeConfirm') {
+      confirmCalled = true;
       const state = new URL(openedUrl).searchParams.get('state');
       return jsonRes({
         isSuccess: 'true',
-        code: `hms://redirect_uri?code=CODE_FROM_TICKET&state=${state}`
+        code: `hms://redirect_uri?code=CODE_FROM_CONFIRM&state=${state}`
       });
     }
     if (url.includes('/oauth2/v3/token')) {
-      assert.ok(String(init.body || '').includes('code=CODE_FROM_TICKET'));
+      assert.ok(String(init.body || '').includes('code=CODE_FROM_CONFIRM'));
       return jsonRes({ access_token: 'AT_FROM_TICKET', expires_in: 3600 });
     }
     if (url.includes('/userinfo/loginex')) {
@@ -467,11 +553,7 @@ test('manualAuth exchanges loginCallback?ticket=... URL and rejects unrecognized
     const acc = await signInPromise;
     assert.equal(acc.id, 'TICKET_UID');
     assert.ok(ajaxLoginBody.includes('ticket=1ST-MOCK-TICKET-cas'));
-
-    // Unrecognized URL should fail with explicit guidance rather than silently restarting browser OAuth
-    resetMocks();
-    settings.set('manualAuth', 'https://example.com/not-a-callback');
-    await assert.rejects(() => plugin.signIn(), /Unrecognized callback URL/i);
+    assert.equal(confirmCalled, true);
   } finally {
     globalThis.host.openURL = origOpenURL;
     globalThis.host.signInPrompt = origPrompt;

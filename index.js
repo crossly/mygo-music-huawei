@@ -2,6 +2,7 @@
 // Pure ESM JavaScript, zero external dependencies.
 
 const OAUTH_AUTHORIZE_URL = 'https://oauth-login.platform.hicloud.com/oauth2/v3/authorize';
+const OAUTH_DEVICE_CODE_URL = 'https://oauth-login.cloud.huawei.com/oauth2/v3/device/code';
 const OAUTH_TOKEN_URL = 'https://oauth-login.cloud.huawei.com/oauth2/v3/token';
 const API_BASE_URL = 'https://api-drcn.music.dbankcloud.cn';
 const API_FALLBACK_BASE_URL = 'https://api-drcn.music.hicloud.com';
@@ -829,8 +830,42 @@ async function exchangeLoginTicket(ticketParsed) {
   }
   const returnedCodeUrl = safeStr(doc.code, 4096);
   if (!returnedCodeUrl) {
+    if (doc.signatureInfo && typeof doc.signatureInfo === 'object') {
+      const confirmParams = new URLSearchParams();
+      if (doc.cVersion !== undefined && doc.cVersion !== null) {
+        confirmParams.set('cVersion', String(doc.cVersion));
+      }
+      for (const k of Object.keys(doc.signatureInfo)) {
+        const v = doc.signatureInfo[k];
+        if (v !== undefined && v !== null) confirmParams.set(k, String(v));
+      }
+      if (!confirmParams.has('authorize_scope')) {
+        confirmParams.set('authorize_scope', OAUTH_SCOPE);
+      }
+      const confirmRes = await fetch(`https://${ticketParsed.host}/oauth2/ajax/authorizeConfirm`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'interfaceVersion': 'v3',
+          'fromLoginAuth': 'false',
+          'Origin': `https://${ticketParsed.host}`,
+          'Referer': ticketParsed.referer
+        },
+        body: confirmParams.toString()
+      });
+      const confirmText = await confirmRes.text();
+      let confirmDoc = null;
+      try { confirmDoc = JSON.parse(confirmText); } catch (_) {}
+      const confirmedCodeUrl = confirmDoc ? safeStr(confirmDoc.code, 4096) : '';
+      if (confirmedCodeUrl) {
+        const parsedConfirm = parseAuthCallback(confirmedCodeUrl);
+        if (parsedConfirm.kind === 'code' && parsedConfirm.code) {
+          return parsedConfirm;
+        }
+      }
+    }
     const errMsg = safeStr(doc.errorMessage, 200);
-    throw makeError('signIn', errMsg || tr('Unrecognized callback URL. Paste the full hms://redirect_uri?code=... or loginCallback?ticket=... URL.'));
+    throw makeError('signIn', errMsg || tr('This loginCallback ticket has already been consumed by your browser. Please clear Manual OAuth Callback and use the QR code sign-in directly.'));
   }
   const parsed = parseAuthCallback(returnedCodeUrl);
   if (parsed.kind === 'code' && parsed.code) {
@@ -1408,9 +1443,130 @@ async function waitForDesktopCallback(startSessionUpdatedAt, initialManualHash, 
   throw makeError('signIn', lastErrorMsg || tr(MANUAL_WAIT_PROMPT));
 }
 
+async function signInWithDeviceCode(mySeq, startSessionUpdatedAt, initialManualHash) {
+  const pkce = createPkce();
+  const codeForm = new URLSearchParams();
+  codeForm.set('client_id', OAUTH_CLIENT_ID);
+  codeForm.set('scope', OAUTH_SCOPE);
+  codeForm.set('code_challenge', pkce.challenge);
+  codeForm.set('code_challenge_method', 'S256');
+
+  const devRes = await fetch(OAUTH_DEVICE_CODE_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: codeForm.toString()
+  });
+  const devText = await devRes.text();
+  let dev = null;
+  try { dev = JSON.parse(devText); } catch (_) {}
+  if (!devRes.ok || !dev || !dev.device_code || !dev.verification_url) {
+    const desc = dev ? safeStr(dev.error_description || dev.error, 200) : `HTTP ${devRes.status}`;
+    throw makeError('signIn', `Huawei device authorization failed: ${desc}`);
+  }
+
+  const userCode = safeStr(dev.user_code, 64);
+  const baseVerifyUrl = safeStr(dev.verification_url, 512);
+  const qrUrl = userCode
+    ? `${baseVerifyUrl}${baseVerifyUrl.includes('?') ? '&' : '?'}user_code=${encodeURIComponent(userCode)}`
+    : baseVerifyUrl;
+  const pollIntervalMs = Math.max(2000, Math.min(10000, (Number(dev.interval) || 3) * 1000));
+  const scanTtlSec = Math.min(Number(dev.scan_expire_in) || 120, Number(dev.expire_in) || 1800, 240);
+  let deadline = Date.now() + scanTtlSec * 1000;
+  let scannedNotified = false;
+
+  const pushPrompt = (text) => {
+    if (typeof host !== 'undefined' && host && typeof host.signInPrompt === 'function') {
+      try { host.signInPrompt({ qr: qrUrl, text }); } catch (_) {}
+    }
+  };
+
+  pushPrompt(
+    tr('Scan the QR code with your phone to sign in to Huawei Music') +
+    (userCode ? `\n${tr('Verification code')}: ${userCode}` : '')
+  );
+
+  let lastManualHash = initialManualHash;
+  while (Date.now() < deadline && activeSignInWaitSeq === mySeq) {
+    await delayMs(pollIntervalMs);
+    if (activeSignInWaitSeq !== mySeq) break;
+
+    const currentSession = getStoredSession();
+    if (currentSession && Number(currentSession.updatedAt || 0) > startSessionUpdatedAt) {
+      return {
+        id: currentSession.snsUserID,
+        name: currentSession.accountName || tr('Huawei Music Account'),
+        ...(currentSession.avatarUrl ? { imageUrl: currentSession.avatarUrl } : {})
+      };
+    }
+
+    const manualState = getManualAuthStatus(readSetting('manualAuth'));
+    if (!manualState.empty && manualState.hash !== lastManualHash) {
+      lastManualHash = manualState.hash;
+      try {
+        const applied = await applyManualCredential(manualState.clean);
+        if (applied) return applied;
+      } catch (_) {}
+    }
+
+    const pollForm = new URLSearchParams();
+    pollForm.set('grant_type', 'device_code');
+    pollForm.set('client_id', OAUTH_CLIENT_ID);
+    pollForm.set('code', String(dev.device_code));
+    pollForm.set('code_verifier', pkce.verifier);
+
+    let pollRes;
+    let pollText = '';
+    try {
+      pollRes = await fetch(OAUTH_TOKEN_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: pollForm.toString()
+      });
+      pollText = await pollRes.text();
+    } catch (_) {
+      continue;
+    }
+
+    let doc = null;
+    try { doc = JSON.parse(pollText); } catch (_) {}
+
+    if (pollRes.ok && doc && doc.access_token) {
+      return completeWithAccessToken(String(doc.access_token), safeStr(doc.id_token, 8192));
+    }
+
+    const subError = doc ? Number(doc.sub_error || 0) : 0;
+    if (subError === 20411) {
+      // Waiting for user to scan QR code
+      continue;
+    }
+    if (subError === 20412) {
+      // Scanned, waiting for user to confirm authorization on phone
+      if (!scannedNotified) {
+        scannedNotified = true;
+        deadline = Math.max(deadline, Date.now() + 120000);
+        pushPrompt(tr('QR code scanned. Please tap Confirm on your phone to finish signing in.'));
+      }
+      continue;
+    }
+    if (subError === 20414) {
+      throw makeError('signIn', tr('Huawei sign-in was cancelled on your phone'));
+    }
+    if (subError === 20413 || subError === 20415 || subError === 20406 || subError === 20407) {
+      throw makeError('signIn', tr('QR code expired, please click Sign In again'));
+    }
+    const desc = doc ? safeStr(doc.error_description || doc.error, 200) : `HTTP ${pollRes.status}`;
+    throw makeError('signIn', `Huawei device sign-in failed: ${desc}`);
+  }
+
+  throw makeError('signIn', tr('QR code expired, please click Sign In again'));
+}
+
 export async function signIn() {
   const initialManual = getManualAuthStatus(readSetting('manualAuth'));
   const existingBefore = getStoredSession();
+  const startSessionUpdatedAt = existingBefore ? Number(existingBefore.updatedAt || 0) : 0;
+  const mySeq = ++activeSignInWaitSeq;
+
   if (!initialManual.empty) {
     if (existingBefore && existingBefore.sourceManualHash === initialManual.hash) {
       return {
@@ -1421,12 +1577,30 @@ export async function signIn() {
     }
     const pending = storeGet(PENDING_AUTH_KEY);
     const parsedManual = parseAuthCallback(initialManual.clean);
-    if (parsedManual.kind === 'unrecognized') {
-      throw makeError('signIn', tr('Unrecognized callback URL. Paste the full hms://redirect_uri?code=... or loginCallback?ticket=... URL.'));
-    }
-    if ((parsedManual.kind !== 'code' && parsedManual.kind !== 'ticket') || (pending && pending.verifier)) {
-      const applied = await applyManualCredential(initialManual.clean);
-      if (applied) return applied;
+    if (
+      parsedManual.kind === 'session' ||
+      parsedManual.kind === 'accessToken' ||
+      ((parsedManual.kind === 'code' || parsedManual.kind === 'ticket') && pending && pending.verifier)
+    ) {
+      try {
+        const applied = await applyManualCredential(initialManual.clean);
+        if (applied) return applied;
+      } catch (manualErr) {
+        // If a stale or browser-consumed loginCallback?ticket=... URL fails, fall through
+        // smoothly to QR / WebView sign-in instead of trapping the user on an error dialog.
+        if (parsedManual.kind !== 'ticket' && parsedManual.kind !== 'code') {
+          throw manualErr;
+        }
+      }
+    } else if (parsedManual.kind === 'unrecognized') {
+      // Only block on unrecognized manual text when no automatic QR/WebView flow is available.
+      const hasInteractiveHost =
+        typeof host !== 'undefined' &&
+        host &&
+        (typeof host.webSignIn === 'function' || typeof host.signInPrompt === 'function');
+      if (!hasInteractiveHost) {
+        throw makeError('signIn', tr('Unrecognized callback URL. Paste the full hms://redirect_uri?code=... or loginCallback?ticket=... URL.'));
+      }
     }
   }
 
@@ -1452,8 +1626,6 @@ export async function signIn() {
   authUrl.searchParams.set('ui_locales', 'zh-cn');
 
   const finalAuthUrl = authUrl.toString();
-  const startSessionUpdatedAt = existingBefore ? Number(existingBefore.updatedAt || 0) : 0;
-  const mySeq = ++activeSignInWaitSeq;
 
   if (typeof host !== 'undefined' && host && typeof host.webSignIn === 'function') {
     let result;
@@ -1490,6 +1662,21 @@ export async function signIn() {
         }
         return exchangeAuthCode(parsed.code, pkce.verifier, OAUTH_REDIRECT_URI);
       }
+    }
+  }
+
+  // On desktop MyGo Music (where host.webSignIn requires cookie `until` names and doesn't
+  // intercept custom `hms://` redirects), use Huawei's native OAuth2 Device Flow with PKCE:
+  // displays a scannable QR code inside MyGo's Sign-In dialog and finishes automatically!
+  if (typeof host !== 'undefined' && host && typeof host.signInPrompt === 'function') {
+    try {
+      return await signInWithDeviceCode(mySeq, startSessionUpdatedAt, initialManual.hash);
+    } catch (devErr) {
+      const msg = devErr && devErr.message ? String(devErr.message) : String(devErr);
+      if (/cancel|expired|过期|取消/i.test(msg)) {
+        throw devErr;
+      }
+      logWarn(`device_code sign-in unavailable, falling back to browser flow: ${scrubLogDetail(msg)}`);
     }
   }
 
