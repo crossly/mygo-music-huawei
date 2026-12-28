@@ -1310,3 +1310,347 @@ test('v0.1.10: falls back to similarTracks detail path when privatefm is unavail
   assert.deepEqual(simSec.tracks.map((t) => t.id), ['SIM_FB']);
   assert.equal(privateFmCalls, 1, 'privatefm tried once before falling back');
 });
+
+test('v0.1.12: proactively refreshes expired music session via saved refresh_token without signing out', async () => {
+  resetMocks();
+  await plugin.signOut();
+  storage.set('hw_session_v1', {
+    token: 'OLD_EXPIRED_TOKEN',
+    snsUserID: 'UID_AUTO_REFRESH',
+    refreshToken: 'RT_VALID_1',
+    expireTime: '20200101000000',
+    expireMs: Date.now() - 60000,
+    accountName: '隐形人 · VIP',
+    accountBaseName: '隐形人',
+    avatarUrl: 'https://example.com/avatar.png',
+    vipPlan: 'VIP',
+    isVip: true,
+    updatedAt: Date.now() - 86400000
+  });
+
+  let refreshCalls = 0;
+  let loginExCalls = 0;
+  fetchHandler = async (url, init) => {
+    if (url.includes('/oauth2/v3/token')) {
+      refreshCalls++;
+      const body = String(init && init.body || '');
+      assert.ok(body.includes('grant_type=refresh_token'));
+      assert.ok(body.includes('refresh_token=RT_VALID_1'));
+      return jsonRes({
+        access_token: 'NEW_OAUTH_ACCESS',
+        refresh_token: 'RT_ROTATED_2',
+        expires_in: 3600
+      });
+    }
+    if (url.includes('/userinfo/loginex')) {
+      loginExCalls++;
+      return jsonRes({
+        result: { resultCode: '000000' },
+        token: 'FRESH_MUSIC_TOKEN',
+        snsUserID: 'UID_AUTO_REFRESH',
+        expireTime: '20991231235959'
+      });
+    }
+    if (url.includes('/subscription/detail')) {
+      return jsonRes({
+        result: { resultCode: '000000' },
+        domainSubInfos: [{ domainType: '1', subInfos: [{ productType: '30', productName: '超钻VIP' }] }]
+      });
+    }
+    return jsonRes({ result: { resultCode: '000000' } });
+  };
+
+  const acc = await plugin.account();
+  assert.ok(acc, 'account() should seamlessly refresh and stay signed in');
+  assert.equal(acc.id, 'UID_AUTO_REFRESH');
+  assert.equal(acc.name, '隐形人 · 超钻VIP');
+  assert.equal(acc.imageUrl, 'https://example.com/avatar.png');
+  assert.equal(refreshCalls, 1);
+  assert.equal(loginExCalls, 1);
+  const stored = storage.get('hw_session_v1');
+  assert.equal(stored.token, 'FRESH_MUSIC_TOKEN');
+  assert.equal(stored.refreshToken, 'RT_ROTATED_2');
+});
+
+test('v0.1.12: retries 401 auth error transparently via refresh_token and preserves session on transient network failure', async () => {
+  resetMocks();
+  await plugin.signOut();
+  storage.set('hw_session_v1', {
+    token: 'STALE_SERVER_TOKEN',
+    snsUserID: 'UID_401_RETRY',
+    refreshToken: 'RT_FOR_401',
+    expireTime: '20991231235959',
+    accountName: 'Tester',
+    accountBaseName: 'Tester',
+    updatedAt: Date.now()
+  });
+
+  let recentAttempts = 0;
+  let refreshCalls = 0;
+  fetchHandler = async (url) => {
+    if (url.includes('/oauth2/v3/token')) {
+      refreshCalls++;
+      return jsonRes({
+        access_token: 'NEW_ACCESS_401',
+        expires_in: 3600
+      });
+    }
+    if (url.includes('/userinfo/loginex')) {
+      return jsonRes({
+        result: { resultCode: '000000' },
+        token: 'NEW_MUSIC_TOKEN_401',
+        snsUserID: 'UID_401_RETRY',
+        expireTime: '20991231235959'
+      });
+    }
+    if (url.includes('/subscription/detail')) {
+      return jsonRes({ result: { resultCode: '000000' }, domainSubInfos: [] });
+    }
+    if (url.includes('/recentlyplayed/query')) {
+      recentAttempts++;
+      if (recentAttempts === 1) {
+        return jsonRes({ result: { resultCode: '401', resultMessage: 'token expired' } }, 401);
+      }
+      return jsonRes({
+        result: { resultCode: '000000' },
+        contentSimpleInfos: [{ contentID: 'SONG_401', contentName: 'Refreshed Song', artistName: 'Artist', status: '1' }]
+      });
+    }
+    return jsonRes({ result: { resultCode: '000000' } });
+  };
+
+  const recentTracks = await plugin.recent();
+  assert.equal(refreshCalls, 1);
+  assert.equal(recentAttempts, 2);
+  assert.equal(recentTracks.length, 1);
+  assert.equal(recentTracks[0].id, 'SONG_401');
+  // Original refreshToken preserved when OAuth response didn't rotate it
+  assert.equal(storage.get('hw_session_v1').refreshToken, 'RT_FOR_401');
+
+  // Now simulate network outage during refresh — session MUST NOT be wiped
+  storage.set('hw_session_v1', {
+    token: 'EXPIRED_OFFLINE',
+    snsUserID: 'UID_OFFLINE',
+    refreshToken: 'RT_KEEP_OFFLINE',
+    expireMs: Date.now() - 10000,
+    accountName: 'Offline User',
+    accountBaseName: 'Offline User',
+    updatedAt: Date.now() - 100000
+  });
+  fetchHandler = async () => {
+    throw new Error('ECONNRESET');
+  };
+  const offlineAcc = await plugin.account();
+  assert.ok(offlineAcc, 'Offline transient refresh failure must not sign out the user');
+  assert.equal(offlineAcc.id, 'UID_OFFLINE');
+  assert.equal(storage.get('hw_session_v1').refreshToken, 'RT_KEEP_OFFLINE');
+});
+
+test('v0.1.12: concurrent account()+home() triggers single-flight refresh and preserves rotated refresh_token and caches', async () => {
+  resetMocks();
+  await plugin.signOut();
+  storage.set('hw_session_v1', {
+    token: 'OLD_CONCURRENT_TOKEN',
+    snsUserID: 'UID_CONCURRENT',
+    refreshToken: 'RT_CONC_1',
+    expireTime: '20200101000000',
+    expireMs: Date.now() - 60000,
+    accountName: '并发用户 · 超级音乐会员',
+    accountBaseName: '并发用户',
+    vipPlan: '超级音乐会员',
+    isVip: true,
+    updatedAt: Date.now() - 86400000
+  });
+
+  let refreshCalls = 0;
+  let recentCalls = 0;
+  fetchHandler = async (url, init) => {
+    if (url.includes('/oauth2/v3/token')) {
+      refreshCalls++;
+      // Delay slightly so account() + home() (recent + playlists) definitely overlap
+      await new Promise((r) => setTimeout(r, 30));
+      const body = String(init && init.body || '');
+      assert.ok(body.includes('refresh_token=RT_CONC_1'));
+      return jsonRes({
+        access_token: 'NEW_CONC_ACCESS',
+        refresh_token: 'RT_CONC_2',
+        expires_in: 3600
+      });
+    }
+    if (url.includes('/userinfo/loginex')) {
+      return jsonRes({
+        result: { resultCode: '000000' },
+        token: 'NEW_CONC_MUSIC_TOKEN',
+        snsUserID: 'UID_CONCURRENT',
+        expireTime: '20991231235959'
+      });
+    }
+    if (url.includes('/subscription/detail')) {
+      // Simulate transient failure on VIP endpoint: existing VIP badge must be preserved
+      return jsonRes({ result: { resultCode: '990000', resultMessage: 'busy' } }, 200);
+    }
+    if (url.includes('/recentlyplayed/query')) {
+      recentCalls++;
+      return jsonRes({
+        result: { resultCode: '000000' },
+        contentSimpleInfos: [{ contentID: 'SONG_CONC', contentName: 'Concurrent Song', artistName: 'Artist', status: '1' }]
+      });
+    }
+    if (url.includes('/favorite/simple/all') || url.includes('/myplaylist/query') || url.includes('/discover/')) {
+      return jsonRes({ result: { resultCode: '000000' }, contentSimpleInfos: [], playlists: [], playlistSimpleInfos: [] });
+    }
+    return jsonRes({ result: { resultCode: '000000' } });
+  };
+
+  const [acc, home] = await Promise.all([plugin.account(), plugin.home()]);
+  assert.equal(refreshCalls, 1, 'concurrent calls must share one single-flight refresh');
+  assert.ok(acc);
+  assert.equal(acc.id, 'UID_CONCURRENT');
+  assert.equal(acc.name, '并发用户 · 超级音乐会员', 'VIP badge preserved when /subscription/detail fails transiently');
+  assert.ok(home && Array.isArray(home.sections));
+  assert.equal(storage.get('hw_session_v1').refreshToken, 'RT_CONC_2');
+
+  // Calling recent() right after refresh must reuse cache for the same snsUserID
+  const cachedRecent = await plugin.recent();
+  assert.equal(cachedRecent.length, 1);
+  assert.equal(recentCalls, 1, 'cache must not be invalidated by token change for same user');
+});
+
+test('v0.1.12: rotated refresh_token persists across transient loginex failure, cooldown throttles 503, invalid_grant wipes, and 401 retry terminates', async () => {
+  resetMocks();
+  await plugin.signOut();
+
+  // Case A: OAuth rotates RT_A1 -> RT_A2, then loginex fails with 503.
+  // RT_A2 must already be saved so a subsequent retry sends RT_A2 (not consumed RT_A1).
+  storage.set('hw_session_v1', {
+    token: 'OLD_TOKEN_A',
+    snsUserID: 'UID_ROTATE_FAIL',
+    refreshToken: 'RT_A1',
+    expireMs: Date.now() - 60000,
+    accountName: 'RotateUser',
+    accountBaseName: 'RotateUser',
+    updatedAt: Date.now() - 100000
+  });
+  const seenRefreshTokens = [];
+  let failLoginEx = true;
+  fetchHandler = async (url, init) => {
+    if (url.includes('/oauth2/v3/token')) {
+      const body = String(init && init.body || '');
+      const m = body.match(/refresh_token=([^&]+)/);
+      if (m) seenRefreshTokens.push(decodeURIComponent(m[1]));
+      return jsonRes({
+        access_token: 'ACCESS_A',
+        refresh_token: seenRefreshTokens.length === 1 ? 'RT_A2' : 'RT_A3',
+        expires_in: 3600
+      });
+    }
+    if (url.includes('/userinfo/loginex')) {
+      if (failLoginEx) {
+        return jsonRes({ result: { resultCode: '990000', resultMessage: 'temp error' } }, 503);
+      }
+      return jsonRes({
+        result: { resultCode: '000000' },
+        token: 'TOKEN_A_RECOVERED',
+        snsUserID: 'UID_ROTATE_FAIL',
+        expireTime: '20991231235959'
+      });
+    }
+    if (url.includes('/subscription/detail')) {
+      return jsonRes({ result: { resultCode: '000000' }, domainSubInfos: [] });
+    }
+    return jsonRes({ result: { resultCode: '000000' } });
+  };
+
+  // First call fails on loginex (all retries) -> transient error, RT_A2 already persisted, cooldown armed
+  await assert.rejects(() => plugin.recent(), (err) => err && err.code === 'network');
+  assert.equal(storage.get('hw_session_v1').refreshToken, 'RT_A2', 'rotated RT_A2 persisted before loginex');
+  assert.deepEqual(seenRefreshTokens, ['RT_A1']);
+
+  // Second call within cooldown MUST NOT hammer /oauth2/v3/token, and throws transient network (not signIn)
+  await assert.rejects(() => plugin.recent(), (err) => err && err.code === 'network');
+  assert.deepEqual(seenRefreshTokens, ['RT_A1'], 'cooldown throttles repeat refresh attempts on expired session');
+  failLoginEx = false;
+
+  // Case B: OAuth 503 transient failure honors cooldown & preserves session; terminal invalid_grant wipes session
+  await plugin.signOut();
+  storage.set('hw_session_v1', {
+    token: 'OLD_TOKEN_B',
+    snsUserID: 'UID_TERM',
+    refreshToken: 'RT_TERM',
+    expireMs: Date.now() - 60000,
+    accountName: 'TermUser',
+    accountBaseName: 'TermUser',
+    updatedAt: Date.now() - 100000
+  });
+  let oauthCallsB = 0;
+  fetchHandler = async (url) => {
+    if (url.includes('/oauth2/v3/token')) {
+      oauthCallsB++;
+      return jsonRes({ error: 'temporarily_unavailable' }, 503);
+    }
+    return jsonRes({ result: { resultCode: '000000' } });
+  };
+  await assert.rejects(() => plugin.recent(), (err) => err && err.code === 'network');
+  await assert.rejects(() => plugin.recent(), (err) => err && err.code === 'network');
+  assert.equal(oauthCallsB, 1, '503 refresh failure honors REFRESH_FAIL_COOLDOWN_MS');
+  assert.equal(storage.get('hw_session_v1').refreshToken, 'RT_TERM');
+
+  // Clear cooldown via signOut & re-seed to test terminal invalid_grant
+  await plugin.signOut();
+  storage.set('hw_session_v1', {
+    token: 'OLD_TOKEN_REVOKED',
+    snsUserID: 'UID_REVOKED',
+    refreshToken: 'RT_REVOKED',
+    expireMs: Date.now() - 60000,
+    accountName: 'RevokedUser',
+    accountBaseName: 'RevokedUser',
+    updatedAt: Date.now() - 100000
+  });
+  fetchHandler = async (url) => {
+    if (url.includes('/oauth2/v3/token')) {
+      return jsonRes({ error: 'invalid_grant', error_description: 'refresh token expired' }, 400);
+    }
+    return jsonRes({ result: { resultCode: '000000' } });
+  };
+  await assert.rejects(() => plugin.recent(), (err) => err && err.code === 'signIn');
+  assert.equal(storage.get('hw_session_v1'), undefined, 'terminal invalid_grant wipes stored session');
+
+  // Case C: 401 retry loop terminates cleanly when retried call STILL returns 401
+  await plugin.signOut();
+  storage.set('hw_session_v1', {
+    token: 'BAD_MUSIC_TOKEN',
+    snsUserID: 'UID_401_LOOP',
+    refreshToken: 'RT_LOOP',
+    expireTime: '20991231235959',
+    accountName: 'LoopUser',
+    accountBaseName: 'LoopUser',
+    updatedAt: Date.now()
+  });
+  let loopRecentCalls = 0;
+  let loopRefreshCalls = 0;
+  fetchHandler = async (url) => {
+    if (url.includes('/oauth2/v3/token')) {
+      loopRefreshCalls++;
+      return jsonRes({ access_token: 'ACCESS_LOOP', expires_in: 3600 });
+    }
+    if (url.includes('/userinfo/loginex')) {
+      return jsonRes({
+        result: { resultCode: '000000' },
+        token: 'NEW_BAD_MUSIC_TOKEN',
+        snsUserID: 'UID_401_LOOP',
+        expireTime: '20991231235959'
+      });
+    }
+    if (url.includes('/subscription/detail')) {
+      return jsonRes({ result: { resultCode: '000000' }, domainSubInfos: [] });
+    }
+    if (url.includes('/recentlyplayed/query')) {
+      loopRecentCalls++;
+      return jsonRes({ result: { resultCode: '401', resultMessage: 'still unauthorized' } }, 401);
+    }
+    return jsonRes({ result: { resultCode: '000000' } });
+  };
+  await assert.rejects(() => plugin.recent(), (err) => err && err.code === 'signIn');
+  assert.equal(loopRefreshCalls, 1, '401 must only trigger one refresh retry');
+  assert.equal(loopRecentCalls, 2, '401 must terminate after single retry without looping');
+});

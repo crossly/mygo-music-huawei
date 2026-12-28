@@ -35,6 +35,8 @@ let transientCooldownUntil = 0;
 let lastAuthActivityAt = 0;
 let wakeInflight = null;
 let wakeCooldownUntil = 0;
+let refreshInflight = null;
+let refreshCooldownUntil = 0;
 let privateFmDisabledUntil = 0;
 let cachedSessionOwnerKey = '';
 const LIKED_SET_TTL_MS = 2 * 60 * 1000;
@@ -43,6 +45,8 @@ const SIMILAR_CACHE_TTL_MS = 10 * 60 * 1000;
 const TRANSIENT_COOLDOWN_MS = 15 * 1000;
 const WAKE_COOLDOWN_MS = 30 * 1000;
 const SESSION_STALE_MS = 8 * 60 * 1000;
+const SESSION_REFRESH_AHEAD_MS = 2 * 60 * 60 * 1000;
+const REFRESH_FAIL_COOLDOWN_MS = 60 * 1000;
 const PRIVATE_FM_RETRY_MS = 30 * 60 * 1000;
 let recentCache = null;
 let recentCacheAt = 0;
@@ -55,7 +59,7 @@ const stationCursorMap = new Map();
 const stationSeenMap = new Map();
 let rngCounter = 0;
 
-function clearSessionCaches() {
+function clearSessionCaches({ clearRefreshState = false } = {}) {
   cachedSessionOwnerKey = '';
   likeStateCache.clear();
   likedIdSet.clear();
@@ -72,11 +76,15 @@ function clearSessionCaches() {
   transientCooldownUntil = 0;
   lastAuthActivityAt = 0;
   wakeCooldownUntil = 0;
+  if (clearRefreshState) {
+    refreshInflight = null;
+    refreshCooldownUntil = 0;
+  }
   privateFmDisabledUntil = 0;
 }
 
 function ensureCacheOwner(session) {
-  const key = session ? `${session.snsUserID || ''}:${session.token || ''}` : '';
+  const key = session ? safeStr(session.snsUserID, 128) : '';
   if (key !== cachedSessionOwnerKey) {
     clearSessionCaches();
     cachedSessionOwnerKey = key;
@@ -339,28 +347,190 @@ function formatUtcCompact(date) {
   );
 }
 
-function getStoredSession() {
+function getStoredSession({ allowExpiredWithRefresh = true } = {}) {
   const raw = storeGet(SESSION_KEY);
   if (!raw || typeof raw !== 'object') return null;
   const token = safeStr(raw.token, 4096);
   const snsUserID = safeStr(raw.snsUserID, 128);
   if (!token || !snsUserID) return null;
+  const refreshToken = safeStr(raw.refreshToken, 4096);
   const expireMs = Number(raw.expireMs) || parseCompactUtcTimestamp(raw.expireTime);
-  if (expireMs > 0 && expireMs <= Date.now()) {
+  const isExpired = expireMs > 0 && expireMs <= Date.now();
+  if (isExpired && !(allowExpiredWithRefresh && refreshToken)) {
     return null;
   }
   return {
     token,
     snsUserID,
+    refreshToken,
+    oauthExpireMs: Number(raw.oauthExpireMs) || 0,
     expireTime: safeStr(raw.expireTime, 32),
     expireMs,
+    isExpired,
     accountName: safeStr(raw.accountName, 120),
+    accountBaseName: safeStr(raw.accountBaseName, 120),
     avatarUrl: safeStr(raw.avatarUrl, 512),
     vipPlan: safeStr(raw.vipPlan, 80),
     isVip: Boolean(raw.isVip),
     sourceManualHash: safeStr(raw.sourceManualHash, 64),
     updatedAt: Number(raw.updatedAt) || 0
   };
+}
+
+function isOAuthRefreshTerminalFailure(status, doc) {
+  const errCode = doc ? safeStr(doc.error, 120).toLowerCase() : '';
+  const subError = doc ? Number(doc.sub_error || 0) : 0;
+  if (errCode === 'invalid_grant' || errCode === 'invalid_token' || errCode === 'unauthorized_client') {
+    return true;
+  }
+  if ([20001, 20002, 20004, 20005, 20406, 20407, 20413, 20415, 31204].includes(subError)) {
+    return true;
+  }
+  if (status === 400 || status === 401) {
+    const desc = doc ? safeStr(doc.error_description, 240).toLowerCase() : '';
+    if (/(invalid|expired|revoked).{0,20}(refresh|token|grant)/.test(desc)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function refreshHuaweiSession(force = false) {
+  const existing = getStoredSession({ allowExpiredWithRefresh: true });
+  if (!existing || !existing.refreshToken) {
+    return null;
+  }
+  if (!force && Date.now() < refreshCooldownUntil) {
+    return null;
+  }
+  if (refreshInflight) {
+    return refreshInflight;
+  }
+  const task = (async () => {
+    const form = new URLSearchParams();
+    form.set('grant_type', 'refresh_token');
+    form.set('client_id', OAUTH_CLIENT_ID);
+    form.set('refresh_token', existing.refreshToken);
+
+    let res;
+    let text = '';
+    try {
+      res = await fetch(OAUTH_TOKEN_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: form.toString()
+      });
+      text = await res.text();
+    } catch (netErr) {
+      refreshCooldownUntil = Date.now() + REFRESH_FAIL_COOLDOWN_MS;
+      logWarn(`refresh_token network error: ${scrubLogDetail(netErr && netErr.message ? netErr.message : String(netErr))}`);
+      const err = makeError('network', tr('Huawei Music service is temporarily busy, please try again shortly'));
+      err.transientRefresh = true;
+      throw err;
+    }
+
+    let doc = null;
+    try { doc = JSON.parse(text); } catch (_) {}
+
+    if (res.ok && doc && doc.access_token) {
+      const nextRefreshToken = safeStr(doc.refresh_token, 4096) || existing.refreshToken;
+      const nextIdToken = safeStr(doc.id_token, 8192);
+      const expiresIn = Number(doc.expires_in) || 0;
+      const nextOauthExpireMs = expiresIn > 0 ? Date.now() + expiresIn * 1000 : existing.oauthExpireMs;
+      // Persist any rotated refresh_token BEFORE calling loginex so a transient
+      // loginex outage never loses a one-time rotated refresh_token.
+      const prevForComplete = {
+        ...existing,
+        refreshToken: nextRefreshToken,
+        oauthExpireMs: nextOauthExpireMs
+      };
+      if (nextRefreshToken !== existing.refreshToken || nextOauthExpireMs !== existing.oauthExpireMs) {
+        const latest = getStoredSession({ allowExpiredWithRefresh: true });
+        if (latest && latest.refreshToken === existing.refreshToken) {
+          storeSet(SESSION_KEY, {
+            ...latest,
+            refreshToken: nextRefreshToken,
+            oauthExpireMs: nextOauthExpireMs,
+            updatedAt: Date.now()
+          });
+        }
+      }
+      try {
+        await completeWithAccessToken(String(doc.access_token), nextIdToken, {
+          refreshToken: nextRefreshToken,
+          expiresIn,
+          prevSession: prevForComplete
+        });
+      } catch (loginErr) {
+        if (!loginErr || loginErr.code !== 'signIn') {
+          refreshCooldownUntil = Date.now() + REFRESH_FAIL_COOLDOWN_MS;
+        }
+        throw loginErr;
+      }
+      refreshCooldownUntil = 0;
+      return getStoredSession({ allowExpiredWithRefresh: true });
+    }
+
+    if (isOAuthRefreshTerminalFailure(res.status, doc)) {
+      const desc = doc ? safeStr(doc.error_description || doc.error, 200) : `HTTP ${res.status}`;
+      logWarn(`refresh_token revoked/expired: status=${res.status} detail="${scrubLogDetail(desc)}"`);
+      const latest = getStoredSession({ allowExpiredWithRefresh: true });
+      if (!latest || latest.refreshToken === existing.refreshToken) {
+        storeSet(SESSION_KEY, null);
+        clearSessionCaches({ clearRefreshState: true });
+      }
+      throw makeError('signIn', tr('Huawei Music session expired, please sign in again'));
+    }
+
+    refreshCooldownUntil = Date.now() + REFRESH_FAIL_COOLDOWN_MS;
+    const desc = doc ? safeStr(doc.error_description || doc.error, 200) : `HTTP ${res.status}`;
+    logWarn(`refresh_token transient failure: status=${res.status} detail="${scrubLogDetail(desc)}"`);
+    const err = makeError('network', tr('Huawei Music service is temporarily busy, please try again shortly'));
+    err.transientRefresh = true;
+    throw err;
+  })();
+
+  refreshInflight = task;
+  try {
+    return await task;
+  } finally {
+    if (refreshInflight === task) {
+      refreshInflight = null;
+    }
+  }
+}
+
+async function ensureValidSession(forceRefresh = false) {
+  const session = getStoredSession({ allowExpiredWithRefresh: true });
+  if (!session) {
+    throw makeError('signIn', tr('Please sign in to Huawei Music first'));
+  }
+  const nearExpiry = session.expireMs > 0 && (session.expireMs - Date.now() <= SESSION_REFRESH_AHEAD_MS);
+  if ((forceRefresh || session.isExpired || nearExpiry) && session.refreshToken) {
+    try {
+      const refreshed = await refreshHuaweiSession(forceRefresh);
+      if (refreshed) {
+        return refreshed;
+      }
+      if (session.isExpired && Date.now() < refreshCooldownUntil) {
+        const err = makeError('network', tr('Huawei Music service is temporarily busy, please try again shortly'));
+        err.transientRefresh = true;
+        throw err;
+      }
+    } catch (err) {
+      if (err && err.code === 'signIn') {
+        throw err;
+      }
+      if (!forceRefresh && !session.isExpired) {
+        return session;
+      }
+      throw err;
+    }
+  }
+  if (session.isExpired) {
+    throw makeError('signIn', tr('Huawei Music session expired, please sign in again'));
+  }
+  return session;
 }
 
 function requireSession() {
@@ -497,16 +667,16 @@ async function wakeSession(snsUserID) {
   return wakeInflight;
 }
 
-async function huaweiRequest(method, path, { query, body, auth = false, token, clearSessionOnAuthError = false, retry = true } = {}) {
+async function huaweiRequest(method, path, { query, body, auth = false, token, clearSessionOnAuthError = false, retry = true, _retriedAfterRefresh = false } = {}) {
   let effectiveToken = token || '';
   let effectiveUid = '';
   if (auth) {
     if (!effectiveToken) {
-      const session = requireSession();
+      const session = await ensureValidSession(false);
       effectiveToken = session.token;
       effectiveUid = session.snsUserID;
     } else {
-      const stored = getStoredSession();
+      const stored = getStoredSession({ allowExpiredWithRefresh: true });
       if (stored && stored.token === effectiveToken) effectiveUid = stored.snsUserID;
     }
   }
@@ -577,9 +747,25 @@ async function huaweiRequest(method, path, { query, body, auth = false, token, c
     logWarn(
       `auth error on ${method} ${path} status=${res.status} code=${code || 'none'} clear=${clearSessionOnAuthError ? 'yes' : 'no'}${safeDetail ? ` detail="${safeDetail}"` : ''}`
     );
+    if (!token && !_retriedAfterRefresh) {
+      const currentStored = getStoredSession({ allowExpiredWithRefresh: true });
+      if (currentStored && currentStored.refreshToken) {
+        const refreshed = await refreshHuaweiSession(true);
+        if (refreshed && refreshed.token) {
+          return huaweiRequest(method, path, {
+            query,
+            body,
+            auth,
+            clearSessionOnAuthError,
+            retry,
+            _retriedAfterRefresh: true
+          });
+        }
+      }
+    }
     if (clearSessionOnAuthError && !token) {
       storeSet(SESSION_KEY, null);
-      clearSessionCaches();
+      clearSessionCaches({ clearRefreshState: true });
     }
     throw makeError('signIn', tr('Huawei Music session expired, please sign in again'));
   }
@@ -640,7 +826,13 @@ function parseAuthCallback(rawInput) {
       }
       const accessToken = safeStr(obj.access_token || obj.accessToken, 4096);
       if (accessToken) {
-        return { kind: 'accessToken', accessToken, idToken: safeStr(obj.id_token || obj.idToken, 8192) };
+        return {
+          kind: 'accessToken',
+          accessToken,
+          idToken: safeStr(obj.id_token || obj.idToken, 8192),
+          refreshToken: safeStr(obj.refresh_token || obj.refreshToken, 4096),
+          expiresIn: Number(obj.expires_in || obj.expiresIn) || 0
+        };
       }
     } catch (_) {}
     return { kind: 'unrecognized' };
@@ -685,7 +877,13 @@ function parseAuthCallback(rawInput) {
     }
     const accessToken = safeStr(params.get('access_token') || params.get('accessToken'), 4096);
     if (accessToken) {
-      return { kind: 'accessToken', accessToken, idToken: safeStr(params.get('id_token') || params.get('idToken'), 8192) };
+      return {
+        kind: 'accessToken',
+        accessToken,
+        idToken: safeStr(params.get('id_token') || params.get('idToken'), 8192),
+        refreshToken: safeStr(params.get('refresh_token') || params.get('refreshToken'), 4096),
+        expiresIn: Number(params.get('expires_in') || params.get('expiresIn')) || 0
+      };
     }
     return { kind: 'unrecognized' };
   }
@@ -726,14 +924,15 @@ async function fetchVipSummary(token) {
         }
       }
     }
-    return { isVip: bestRank > 0, vipPlan: bestName };
+    return { isVip: bestRank > 0, vipPlan: bestName, failed: false };
   } catch (_) {
-    return { isVip: false, vipPlan: '' };
+    return { isVip: false, vipPlan: '', failed: true };
   }
 }
 
-async function completeWithAccessToken(accessToken, idToken) {
+async function completeWithAccessToken(accessToken, idToken, oauthMeta = {}) {
   const profile = decodeJwtPayload(idToken);
+  const prevSession = oauthMeta && oauthMeta.prevSession ? oauthMeta.prevSession : getStoredSession({ allowExpiredWithRefresh: true });
   const loginDoc = await huaweiRequest('POST', '/music-odpapp-service/v5/service/userinfo/loginex', {
     body: { accessToken }
   });
@@ -744,20 +943,39 @@ async function completeWithAccessToken(accessToken, idToken) {
     throw makeError('signIn', 'Huawei Music session exchange returned empty credentials');
   }
   const vip = await fetchVipSummary(token);
+  const samePrevUser = Boolean(prevSession && prevSession.snsUserID === snsUserID);
+  const effectiveIsVip = vip.failed && samePrevUser ? Boolean(prevSession.isVip) : vip.isVip;
+  const effectiveVipPlan = vip.failed && samePrevUser ? safeStr(prevSession.vipPlan, 80) : vip.vipPlan;
+  const prevBaseName = prevSession
+    ? (prevSession.accountBaseName ||
+      (prevSession.vipPlan && prevSession.accountName.endsWith(` · ${prevSession.vipPlan}`)
+        ? prevSession.accountName.slice(0, -(prevSession.vipPlan.length + 3))
+        : prevSession.accountName))
+    : '';
   const baseName =
     safeStr(profile.display_name || profile.name || profile.nickname || profile.preferred_username, 120) ||
+    prevBaseName ||
     tr('Huawei Music Account');
-  const displayName = vip.isVip && vip.vipPlan ? `${baseName} · ${vip.vipPlan}` : baseName;
-  const avatarUrl = safeStr(profile.picture || profile.avatar, 512);
+  const displayName = effectiveIsVip && effectiveVipPlan ? `${baseName} · ${effectiveVipPlan}` : baseName;
+  const avatarUrl = safeStr(profile.picture || profile.avatar, 512) || (prevSession ? prevSession.avatarUrl : '');
+  const refreshToken = safeStr(oauthMeta && oauthMeta.refreshToken, 4096) || (prevSession ? prevSession.refreshToken : '');
+  const expiresInSec = Number(oauthMeta && oauthMeta.expiresIn) || 0;
+  const oauthExpireMs = expiresInSec > 0
+    ? Date.now() + expiresInSec * 1000
+    : (prevSession ? prevSession.oauthExpireMs : 0);
   const session = {
     token,
     snsUserID,
+    refreshToken,
+    oauthExpireMs,
     expireTime,
     expireMs: parseCompactUtcTimestamp(expireTime),
     accountName: displayName,
+    accountBaseName: baseName,
     avatarUrl,
-    vipPlan: vip.vipPlan,
-    isVip: vip.isVip,
+    vipPlan: effectiveVipPlan,
+    isVip: effectiveIsVip,
+    sourceManualHash: prevSession ? prevSession.sourceManualHash : '',
     updatedAt: Date.now()
   };
   storeSet(SESSION_KEY, session);
@@ -792,7 +1010,10 @@ async function exchangeAuthCode(code, verifier, redirectUri) {
     const desc = doc ? safeStr(doc.error_description || doc.error, 200) : `HTTP ${res.status}`;
     throw makeError('signIn', `OAuth token exchange failed: ${desc}`);
   }
-  return completeWithAccessToken(String(doc.access_token), safeStr(doc.id_token, 8192));
+  return completeWithAccessToken(String(doc.access_token), safeStr(doc.id_token, 8192), {
+    refreshToken: safeStr(doc.refresh_token, 4096),
+    expiresIn: Number(doc.expires_in) || 0
+  });
 }
 
 const MANUAL_WAIT_PROMPT =
@@ -892,7 +1113,7 @@ async function applyManualCredential(rawText) {
     throw makeError('signIn', parsed.description || parsed.error || 'Authorization denied');
   }
   const sourceManualHash = hashCredential(clean);
-  const existing = getStoredSession();
+  const existing = getStoredSession({ allowExpiredWithRefresh: false });
   if (existing && existing.sourceManualHash && existing.sourceManualHash === sourceManualHash) {
     return {
       id: existing.snsUserID,
@@ -957,8 +1178,11 @@ async function applyManualCredential(rawText) {
     return acc;
   }
   if (parsed.kind === 'accessToken') {
-    const acc = await completeWithAccessToken(parsed.accessToken, parsed.idToken || '');
-    const saved = getStoredSession();
+    const acc = await completeWithAccessToken(parsed.accessToken, parsed.idToken || '', {
+      refreshToken: parsed.refreshToken || '',
+      expiresIn: parsed.expiresIn || 0
+    });
+    const saved = getStoredSession({ allowExpiredWithRefresh: true });
     if (saved) {
       saved.sourceManualHash = sourceManualHash;
       storeSet(SESSION_KEY, saved);
@@ -1414,7 +1638,7 @@ async function waitForDesktopCallback(startSessionUpdatedAt, initialManualHash, 
     await delayMs(800);
     if (activeSignInWaitSeq !== mySeq) break;
 
-    const currentSession = getStoredSession();
+    const currentSession = getStoredSession({ allowExpiredWithRefresh: false });
     if (currentSession && Number(currentSession.updatedAt || 0) > startSessionUpdatedAt) {
       return {
         id: currentSession.snsUserID,
@@ -1448,6 +1672,7 @@ async function signInWithDeviceCode(mySeq, startSessionUpdatedAt, initialManualH
   const codeForm = new URLSearchParams();
   codeForm.set('client_id', OAUTH_CLIENT_ID);
   codeForm.set('scope', OAUTH_SCOPE);
+  codeForm.set('access_type', 'offline');
   codeForm.set('code_challenge', pkce.challenge);
   codeForm.set('code_challenge_method', 'S256');
 
@@ -1490,7 +1715,7 @@ async function signInWithDeviceCode(mySeq, startSessionUpdatedAt, initialManualH
     await delayMs(pollIntervalMs);
     if (activeSignInWaitSeq !== mySeq) break;
 
-    const currentSession = getStoredSession();
+    const currentSession = getStoredSession({ allowExpiredWithRefresh: false });
     if (currentSession && Number(currentSession.updatedAt || 0) > startSessionUpdatedAt) {
       return {
         id: currentSession.snsUserID,
@@ -1531,7 +1756,10 @@ async function signInWithDeviceCode(mySeq, startSessionUpdatedAt, initialManualH
     try { doc = JSON.parse(pollText); } catch (_) {}
 
     if (pollRes.ok && doc && doc.access_token) {
-      return completeWithAccessToken(String(doc.access_token), safeStr(doc.id_token, 8192));
+      return completeWithAccessToken(String(doc.access_token), safeStr(doc.id_token, 8192), {
+        refreshToken: safeStr(doc.refresh_token, 4096),
+        expiresIn: Number(doc.expires_in) || 0
+      });
     }
 
     const subError = doc ? Number(doc.sub_error || 0) : 0;
@@ -1563,8 +1791,9 @@ async function signInWithDeviceCode(mySeq, startSessionUpdatedAt, initialManualH
 
 export async function signIn() {
   const initialManual = getManualAuthStatus(readSetting('manualAuth'));
-  const existingBefore = getStoredSession();
-  const startSessionUpdatedAt = existingBefore ? Number(existingBefore.updatedAt || 0) : 0;
+  const existingBefore = getStoredSession({ allowExpiredWithRefresh: false });
+  const existingRaw = getStoredSession({ allowExpiredWithRefresh: true });
+  const startSessionUpdatedAt = existingRaw ? Number(existingRaw.updatedAt || 0) : 0;
   const mySeq = ++activeSignInWaitSeq;
 
   if (!initialManual.empty) {
@@ -1690,12 +1919,26 @@ export async function signOut() {
   activeSignInWaitSeq++;
   storeSet(SESSION_KEY, null);
   storeSet(PENDING_AUTH_KEY, null);
-  clearSessionCaches();
+  clearSessionCaches({ clearRefreshState: true });
 }
 
 export async function account() {
-  const session = getStoredSession();
+  let session = getStoredSession({ allowExpiredWithRefresh: true });
   if (!session) return null;
+  const nearExpiry = session.expireMs > 0 && (session.expireMs - Date.now() <= SESSION_REFRESH_AHEAD_MS);
+  if ((session.isExpired || nearExpiry) && session.refreshToken) {
+    try {
+      const refreshed = await refreshHuaweiSession(false);
+      if (refreshed) {
+        session = refreshed;
+      }
+    } catch (err) {
+      if (err && err.code === 'signIn') {
+        return null;
+      }
+      // Transient network error: keep showing stored account without logging the user out
+    }
+  }
   const out = {
     id: session.snsUserID,
     name: session.accountName || tr('Huawei Music Account')
